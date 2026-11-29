@@ -1019,7 +1019,7 @@ with tab1:
         m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.4f}")
 
         if res.get("chi2_lower", 0) > 0:
-            st.info(f"Chi-Square Bounds: {res['chi2_lower']:.6f} / {res['chi2_upper']:.6f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
+            st.info(f"Chi-Square Bounds (Error Factor): {res['chi2_lower']:.3f} / {res['chi2_upper']:.3f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
 
         col_tbl1, col_tbl2 = st.columns(2)
         with col_tbl1:
@@ -1110,7 +1110,7 @@ with tab1:
             story.append(Spacer(1, 12))
 
             story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles['Heading2']))
-            chi2_bounds_str = f"{res_data.get('chi2_lower', 0):.6f} / {res_data.get('chi2_upper', 0):.6f}" if res_data.get('chi2_lower', 0) > 0 else "N/A"
+            chi2_bounds_str = f"{res_data.get('chi2_lower', 0):.3f} / {res_data.get('chi2_upper', 0):.3f}" if res_data.get('chi2_lower', 0) > 0 else "N/A"
             stat_data = [
                 [Paragraph("Number of Stations:", stat_label_style), str(res_data.get('num_stations', '-')),
                  Paragraph("Instrument Std Error:", stat_label_style), f"{res_data.get('instrument_std', 0.003)} m/km"],
@@ -1121,7 +1121,7 @@ with tab1:
                 [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.4f}",
                  Paragraph("A Posteriori Variance (σ<sub>0</sub><super>2</super>):", stat_label_style), f"{res_data['sigma0_sq']:.6f}"],
                 [Paragraph("Chi-Square Test (5%):", stat_label_style), str(res_data['chi2_status']),
-                 Paragraph("Chi-Square Bounds:", stat_label_style), chi2_bounds_str],
+                 Paragraph("Lower/Upper Bounds:", stat_label_style), chi2_bounds_str],
             ]
             t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
             t_stat.setStyle(TableStyle([
