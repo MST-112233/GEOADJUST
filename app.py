@@ -55,6 +55,116 @@ def format_deg_to_dms_str(deg):
     return f"{d}° {m}' {s:.4f}\""
 
 
+def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
+    """
+    Loads and standardizes 1D leveling CSV/Excel files into clean columns:
+      - From, To, Diff in Height (m), Distance (m)
+      - From, To, Backsight (m), Foresight (m), Diff in Height (m), Distance (m)
+    Automatically detects headerless files even if 'has_header' is checked.
+    """
+    file_bytes = uploaded_file.getvalue()
+    is_csv = uploaded_file.name.lower().endswith(".csv")
+
+    def _read_raw(header_opt):
+        buf = io.BytesIO(file_bytes)
+        if is_csv:
+            return pd.read_csv(buf, header=header_opt)
+        return pd.read_excel(buf, header=header_opt)
+
+    df_raw = _read_raw(0 if has_header else None)
+    df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+
+    # Auto-detect if row 0 is actually data (e.g., column 2 or 3 is numeric)
+    if has_header and len(df_raw.columns) >= 3:
+        col2_str = str(df_raw.columns[2]).strip()
+        try:
+            float(col2_str)
+            df_raw = _read_raw(None)
+            df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+            has_header = False
+        except ValueError:
+            pass
+
+    n_cols = len(df_raw.columns)
+    if n_cols < 3:
+        raise ValueError("File must have at least 3 columns (From, To, Diff Height OR From, To, Backsight, Foresight).")
+
+    # Normalize column names
+    if not has_header:
+        if n_cols >= 5:
+            df_raw = df_raw.iloc[:, :5].copy()
+            df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)", "Distance (m)"]
+        elif n_cols == 4:
+            # Distinguish between [From, To, Diff Height, Distance] and [From, To, BS, FS]
+            col3_vals = pd.to_numeric(df_raw.iloc[:, 3], errors="coerce")
+            if (col3_vals > 10.0).any():
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+            else:
+                df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)"]
+        else:
+            df_raw.columns = ["From", "To", "Diff in Height (m)"]
+    else:
+        cols_lower = [str(c).strip().lower() for c in df_raw.columns]
+        bs_idx = next((i for i, c in enumerate(cols_lower) if "back" in c or c in ("bs", "bs (m)", "bs(m)")), None)
+        fs_idx = next((i for i, c in enumerate(cols_lower) if "fore" in c or c in ("fs", "fs (m)", "fs(m)")), None)
+        dh_idx = next((i for i, c in enumerate(cols_lower) if "diff" in c or "dh" in c or "delta" in c or ("height" in c and "diff" in c)), None)
+        dist_idx = next((i for i, c in enumerate(cols_lower) if "dist" in c or c in ("d", "d (m)", "d(m)", "length", "len")), None)
+        from_idx = next((i for i, c in enumerate(cols_lower) if "from" in c or "stn1" in c or "start" in c), 0)
+        to_idx = next((i for i, c in enumerate(cols_lower) if c == "to" or "to " in c or "stn2" in c or "end" in c), 1)
+
+        if bs_idx is not None and fs_idx is not None:
+            clean_df = pd.DataFrame({
+                "From": df_raw.iloc[:, from_idx].astype(str).str.strip(),
+                "To": df_raw.iloc[:, to_idx].astype(str).str.strip(),
+                "Backsight (m)": pd.to_numeric(df_raw.iloc[:, bs_idx], errors="coerce"),
+                "Foresight (m)": pd.to_numeric(df_raw.iloc[:, fs_idx], errors="coerce"),
+            })
+            if dist_idx is not None:
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+            else:
+                clean_df["Distance (m)"] = 1.0
+            df_raw = clean_df
+        elif dh_idx is not None:
+            clean_df = pd.DataFrame({
+                "From": df_raw.iloc[:, from_idx].astype(str).str.strip(),
+                "To": df_raw.iloc[:, to_idx].astype(str).str.strip(),
+                "Diff in Height (m)": pd.to_numeric(df_raw.iloc[:, dh_idx], errors="coerce"),
+            })
+            if dist_idx is not None:
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+            else:
+                clean_df["Distance (m)"] = 1.0
+            df_raw = clean_df
+        else:
+            # Positional fallback if custom header names were used
+            if n_cols >= 5:
+                df_raw = df_raw.iloc[:, :5].copy()
+                df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)", "Distance (m)"]
+            elif n_cols == 4:
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+            else:
+                df_raw.columns = ["From", "To", "Diff in Height (m)"]
+
+    # Final standardization & numeric cleanup
+    df_raw["From"] = df_raw["From"].astype(str).str.strip()
+    df_raw["To"] = df_raw["To"].astype(str).str.strip()
+
+    if "Backsight (m)" in df_raw.columns and "Foresight (m)" in df_raw.columns:
+        df_raw["Backsight (m)"] = pd.to_numeric(df_raw["Backsight (m)"], errors="coerce")
+        df_raw["Foresight (m)"] = pd.to_numeric(df_raw["Foresight (m)"], errors="coerce")
+        df_raw["Diff in Height (m)"] = df_raw["Backsight (m)"] - df_raw["Foresight (m)"]
+    elif "Diff in Height (m)" in df_raw.columns:
+        df_raw["Diff in Height (m)"] = pd.to_numeric(df_raw["Diff in Height (m)"], errors="coerce")
+
+    if "Distance (m)" not in df_raw.columns:
+        df_raw["Distance (m)"] = 1.0
+    else:
+        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce").fillna(1.0)
+
+    df_raw = df_raw.dropna(subset=["From", "To", "Diff in Height (m)"]).reset_index(drop=True)
+    return df_raw
+
+
 # --- 1. Page Configuration ---
 st.set_page_config(page_title="GEOADJUST", page_icon="🌐", layout="wide")
 
@@ -667,6 +777,16 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
     st.header("📏 1D Leveling Network Adjustment")
 
+    if "proj_meta" not in st.session_state:
+        st.session_state["proj_meta"] = {
+            "name": "Jalan Contoh 2025",
+            "date": datetime.now().date(),
+            "instrument": "Leica NA320",
+            "observer": auth["username"],
+            "bm_name": "BM1",
+            "bm_height": 100.0000
+        }
+
     input_method = st.radio(
         "Select Data Input Method:",
         ["📁 Upload CSV / Excel File", "✍️ Manual Key-in"],
@@ -678,45 +798,119 @@ with tab1:
     df_input = None
 
     if input_method == "📁 Upload CSV / Excel File":
+        # --- Example Data Input Guide & Sample Downloads ---
+        with st.expander("📖 Example Data Input Formats & Sample Templates (.csv / .xlsx)", expanded=False):
+            st.markdown("Your `.csv` or `.xlsx` file can follow either of the two formats below (`Distance (m)` is optional; if omitted, `1.0 m` is used):")
+            ex_col1, ex_col2 = st.columns(2)
+
+            sample_dh_df = pd.DataFrame([
+                {"From": "BM1", "To": "CP01", "Diff Height (m)": -0.4525, "Distance (m)": 32.1500},
+                {"From": "CP01", "To": "CP02", "Diff Height (m)": -0.9941, "Distance (m)": 52.1330},
+                {"From": "CP02", "To": "BM1", "Diff Height (m)": 1.4469, "Distance (m)": 48.2000},
+            ])
+            sample_bsfs_df = pd.DataFrame([
+                {"From": "BM1", "To": "CP01", "Backsight (m)": 1.1240, "Foresight (m)": 1.5765, "Distance (m)": 32.1500},
+                {"From": "CP01", "To": "CP02", "Backsight (m)": 0.8920, "Foresight (m)": 1.8861, "Distance (m)": 52.1330},
+                {"From": "CP02", "To": "BM1", "Backsight (m)": 2.1050, "Foresight (m)": 0.6581, "Distance (m)": 48.2000},
+            ])
+
+            with ex_col1:
+                st.markdown("**Format 1: Elevation Difference (`From, To, Diff Height (m), Distance (m) [Optional]`)**")
+                st.dataframe(sample_dh_df, use_container_width=True, hide_index=True)
+                b_dh1, b_dh2 = st.columns(2)
+                with b_dh1:
+                    st.download_button(
+                        "⬇️ Sample dH (.csv)",
+                        data=sample_dh_df.to_csv(index=False).encode("utf-8"),
+                        file_name="Sample_1D_DiffHeight.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="dl_sample_dh_csv"
+                    )
+                with b_dh2:
+                    buf_dh_xlsx = io.BytesIO()
+                    with pd.ExcelWriter(buf_dh_xlsx, engine="openpyxl") as writer:
+                        sample_dh_df.to_excel(writer, index=False, sheet_name="Leveling_dH")
+                    st.download_button(
+                        "⬇️ Sample dH (.xlsx)",
+                        data=buf_dh_xlsx.getvalue(),
+                        file_name="Sample_1D_DiffHeight.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_sample_dh_xlsx"
+                    )
+
+            with ex_col2:
+                st.markdown("**Format 2: Backsight & Foresight (`From, To, Backsight / BS (m), Foresight / FS (m), Distance (m) [Optional]`)**")
+                st.dataframe(sample_bsfs_df, use_container_width=True, hide_index=True)
+                b_bs1, b_bs2 = st.columns(2)
+                with b_bs1:
+                    st.download_button(
+                        "⬇️ Sample BS/FS (.csv)",
+                        data=sample_bsfs_df.to_csv(index=False).encode("utf-8"),
+                        file_name="Sample_1D_BS_FS.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="dl_sample_bsfs_csv"
+                    )
+                with b_bs2:
+                    buf_bs_xlsx = io.BytesIO()
+                    with pd.ExcelWriter(buf_bs_xlsx, engine="openpyxl") as writer:
+                        sample_bsfs_df.to_excel(writer, index=False, sheet_name="Leveling_BS_FS")
+                    st.download_button(
+                        "⬇️ Sample BS/FS (.xlsx)",
+                        data=buf_bs_xlsx.getvalue(),
+                        file_name="Sample_1D_BS_FS.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_sample_bsfs_xlsx"
+                    )
+
+        # --- Project Information (Matches Manual Key-in PDF Report Header) ---
+        st.subheader("📝 Project & Benchmark Settings")
+        meta = st.session_state["proj_meta"]
+        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+        with col_m1:
+            upl_proj_name = st.text_input("Project Name", value=meta["name"], key="1d_upl_pname")
+        with col_m2:
+            upl_proj_date = st.date_input("Date", value=meta["date"], key="1d_upl_pdate")
+        with col_m3:
+            upl_proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="1d_upl_pinst")
+        with col_m4:
+            upl_proj_obs = st.text_input("Observer", value=meta["observer"], key="1d_upl_pobs")
+
         col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
         with col_cfg1:
-            bm_name = st.text_input("Fixed Benchmark Station Name", value="BM1", key="1d_bm_name_upl")
+            bm_name = st.text_input("Fixed Benchmark Station Name", value=meta.get("bm_name", "BM1"), key="1d_bm_name_upl")
             has_header = st.checkbox("File contains a header row", value=True, key="1d_header")
         with col_cfg2:
-            bm_height = st.number_input("Benchmark Known RL (m)", value=100.0000, step=0.0001, format="%.4f", key="1d_bm_height_upl")
+            bm_height = st.number_input("Benchmark Known RL (m)", value=float(meta.get("bm_height", 100.0000)), step=0.0001, format="%.4f", key="1d_bm_height_upl")
             instrument_std_1d = st.number_input("Instrument Std Error (m/km)", value=0.003, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/km. Used to compute observation weights: StdErr = C × √(D_km)")
         with col_cfg3:
-            custom_filename = st.text_input("Output Filename Base", value="1D_Adjustment_Report", key="1d_out_name_upl")
+            custom_filename = st.text_input("Output Filename Base", value=f"1D_Report_{upl_proj_name.replace(' ', '_')}", key="1d_out_name_upl")
 
         uploaded_file = st.file_uploader("Upload Leveling File (.csv or .xlsx)", type=["csv", "xlsx"], key="1d_file_uploader")
 
         if uploaded_file is not None:
             try:
-                if uploaded_file.name.endswith(".csv"):
-                    df_input = pd.read_csv(uploaded_file, header=0 if has_header else None)
-                else:
-                    df_input = pd.read_excel(uploaded_file, header=0 if has_header else None)
+                df_input = parse_1d_uploaded_file(uploaded_file, has_header=has_header)
 
-                # Auto-detect whether file contains BS/FS or direct dH
-                has_bs = any('back' in c.lower() or c.lower() == 'bs' for c in df_input.columns)
-                has_fs = any('fore' in c.lower() or c.lower() == 'fs' for c in df_input.columns)
-                has_dh = any('diff' in c.lower() or 'dh' in c.lower() or ('elev' in c.lower() and 'diff' in c.lower()) for c in df_input.columns)
+                st.subheader(f"📋 Input Data Preview ({len(df_input)} Observations)")
+                preview_cfg = {
+                    "Diff in Height (m)": st.column_config.NumberColumn("Diff in Height (m)", format="%.4f"),
+                    "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
+                }
+                if "Backsight (m)" in df_input.columns:
+                    preview_cfg["Backsight (m)"] = st.column_config.NumberColumn("Backsight (m)", format="%.4f")
+                if "Foresight (m)" in df_input.columns:
+                    preview_cfg["Foresight (m)"] = st.column_config.NumberColumn("Foresight (m)", format="%.4f")
 
-                if not has_header or len(df_input.columns) < 3:
-                    # No header: infer format from number of columns
-                    n_cols = len(df_input.columns)
-                    if n_cols >= 5:
-                        rename_map = {0: "From", 1: "To", 2: "Backsight (m)", 3: "Foresight (m)", 4: "Distance (m)"}
-                    elif n_cols == 4:
-                        rename_map = {0: "From", 1: "To", 2: "Diff in Height (m)", 3: "Distance (m)"}
-                    else:
-                        rename_map = {i: ["From", "To", "Diff in Height (m)"][i] for i in range(min(n_cols, 3))}
-                    df_input = df_input.rename(columns=rename_map)
-                elif not (has_bs and has_fs) and not has_dh:
-                    st.warning("Could not detect Backsight/Foresight or Diff in Height columns. Expected columns: From, To, Backsight (m), Foresight (m), Distance (m) OR From, To, Diff in Height (m), Distance (m).")
-
-                st.subheader("📋 Input Data Preview")
-                st.dataframe(df_input.head(10), use_container_width=True)
+                st.dataframe(
+                    df_input,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=preview_cfg
+                )
 
             except Exception as e:
                 st.error(f"Data loading error: {e}")
@@ -726,15 +920,6 @@ with tab1:
             st.session_state["wizard_step"] = 1
         if "manual_records" not in st.session_state:
             st.session_state["manual_records"] = []
-        if "proj_meta" not in st.session_state:
-            st.session_state["proj_meta"] = {
-                "name": "Jalan Contoh 2025",
-                "date": datetime.now().date(),
-                "instrument": "Leica NA320",
-                "observer": auth["username"],
-                "bm_name": "BM1",
-                "bm_height": 100.0000
-            }
 
         step = st.session_state["wizard_step"]
         st.markdown(f"### 🧙‍♂️ Wizard Step {step} of 3")
@@ -769,7 +954,6 @@ with tab1:
             meta = st.session_state["proj_meta"]
             st.info(f"Project: **{meta['name']}** | Benchmark: **{meta['bm_name']} ({meta['bm_height']:.4f} m)**")
 
-            # --- Select observation input mode ---
             input_mode = st.radio(
                 "Select observation input mode:",
                 ["🧮 Backsight (BS) & Foresight (FS)", "📐 Direct Difference in Height (dH)"],
@@ -982,6 +1166,15 @@ with tab1:
         if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True):
             with st.spinner("Computing Least Squares Adjustment..."):
                 try:
+                    st.session_state["proj_meta"] = {
+                        "name": st.session_state.get("1d_upl_pname", "Jalan Contoh 2025"),
+                        "date": st.session_state.get("1d_upl_pdate", datetime.now().date()),
+                        "instrument": st.session_state.get("1d_upl_pinst", "Leica NA320"),
+                        "observer": st.session_state.get("1d_upl_pobs", auth["username"]),
+                        "bm_name": bm_name,
+                        "bm_height": bm_height,
+                        "instrument_std": instrument_std_1d,
+                    }
                     res = adjust_1d_network(df_input, bm_name, bm_height, instrument_std=instrument_std_1d)
                     st.session_state["results_1d"] = res
                     st.session_state["custom_filename_1d"] = custom_filename
