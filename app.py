@@ -1010,12 +1010,13 @@ with tab1:
 
         st.markdown("---")
         st.subheader("📊 Adjustment Statistical Summary (StarNet Format)")
-        m1, m2, m3, m4, m5 = st.columns(5)
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Ref Variance (σ₀²)", f"{res['sigma0_sq']:.6f}")
         m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.5f}")
-        m3.metric("Redundancy (DOF)", res["dof"])
-        m4.metric("Chi-Square Test (5%)", res["chi2_status"])
-        m5.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.4f}")
+        m3.metric("Unknowns", res.get("num_unknowns", "-"))
+        m4.metric("Redundant Obs (DOF)", res["dof"])
+        m5.metric("Chi-Square Test (5%)", res["chi2_status"])
+        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.4f}")
 
         if res.get("chi2_lower", 0) > 0:
             st.info(f"Chi-Square Bounds: {res['chi2_lower']:.6f} / {res['chi2_upper']:.6f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
@@ -1023,23 +1024,199 @@ with tab1:
         col_tbl1, col_tbl2 = st.columns(2)
         with col_tbl1:
             st.subheader("📍 Adjusted Elevations & Error Propagation")
-            st.dataframe(res["stations"], use_container_width=True, hide_index=True)
+            st.dataframe(
+                res["stations"],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Adjusted RL (m)": st.column_config.NumberColumn("Adjusted RL (m)", format="%.4f"),
+                    "Std Dev (m)": st.column_config.NumberColumn("Std Dev (m)", format="%.6f"),
+                    "95% CI (m)": st.column_config.NumberColumn("95% CI (m)", format="%.6f"),
+                }
+            )
 
         with col_tbl2:
             st.subheader("📏 Adjusted Observations & Residuals")
-            st.dataframe(res["residuals"], use_container_width=True, hide_index=True)
+            res_col_cfg = {
+                "Diff in Height (m)": st.column_config.NumberColumn("Diff in Height (m)", format="%.4f"),
+                "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
+                "StdErr (m)": st.column_config.NumberColumn("StdErr (m)", format="%.4f"),
+                "Residual (m)": st.column_config.NumberColumn("Residual (m)", format="%.4f"),
+            }
+            if "Backsight (m)" in res["residuals"].columns:
+                res_col_cfg["Backsight (m)"] = st.column_config.NumberColumn("Backsight (m)", format="%.4f")
+            if "Foresight (m)" in res["residuals"].columns:
+                res_col_cfg["Foresight (m)"] = st.column_config.NumberColumn("Foresight (m)", format="%.4f")
+
+            st.dataframe(
+                res["residuals"],
+                use_container_width=True,
+                hide_index=True,
+                column_config=res_col_cfg
+            )
 
         st.markdown("---")
         
-        from geoadjust_pdf_report import generate_pdf_report
+        from reportlab.lib.pagesizes import letter
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib import colors
 
-        # Determine mode from the observations that produced these results.
-        # For direct dH input, do not print placeholder BS/FS columns.
-        _r = res["residuals"]
-        _bs = pd.to_numeric(_r.get("Backsight (m)", pd.Series(dtype=float)), errors="coerce")
-        _fs = pd.to_numeric(_r.get("Foresight (m)", pd.Series(dtype=float)), errors="coerce")
-        _has_bsfs = bool((_bs.fillna(0).ne(0).any()) or (_fs.fillna(0).ne(0).any()))
-        pdf_bytes = generate_pdf_report(res, meta, input_mode="bsfs" if _has_bsfs else "dh")
+        def generate_pdf_report(res_data, project_meta):
+            pdf_buffer = io.BytesIO()
+            doc = SimpleDocTemplate(pdf_buffer, pagesize=letter, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36)
+            story = []
+            styles = getSampleStyleSheet()
+
+            title_style = ParagraphStyle(
+                'ReportTitle', parent=styles['Heading1'], fontSize=18,
+                textColor=colors.HexColor('#1E88E5'), alignment=1, spaceAfter=4
+            )
+            subtitle_style = ParagraphStyle(
+                'ReportSubtitle', parent=styles['Normal'], fontSize=9,
+                textColor=colors.HexColor('#555555'), alignment=1, spaceAfter=12
+            )
+            stat_label_style = ParagraphStyle(
+                'StatLabel', parent=styles['Normal'], fontSize=9, leading=11
+            )
+            tbl_header_style = ParagraphStyle(
+                'TblHeader', parent=styles['Normal'], fontSize=8.5, leading=10,
+                textColor=colors.whitesmoke, alignment=1, fontName='Helvetica-Bold'
+            )
+            tbl_cell_style = ParagraphStyle(
+                'TblCell', parent=styles['Normal'], fontSize=8.5, leading=10,
+                alignment=1
+            )
+
+            story.append(Paragraph("GEOADJUST — 1D Levelling Adjustment Report", title_style))
+            story.append(Paragraph("Geodetic Network Least Squares Adjustment System (StarNet-Aligned Model)", subtitle_style))
+            story.append(Spacer(1, 8))
+
+            meta_data = [
+                [Paragraph("<b>Project Name:</b>", stat_label_style), Paragraph(str(project_meta.get('name', '-')), stat_label_style),
+                 Paragraph("<b>Date:</b>", stat_label_style), Paragraph(str(project_meta.get('date', '-')), stat_label_style)],
+                [Paragraph("<b>Instrument:</b>", stat_label_style), Paragraph(str(project_meta.get('instrument', '-')), stat_label_style),
+                 Paragraph("<b>Observer:</b>", stat_label_style), Paragraph(str(project_meta.get('observer', '-')), stat_label_style)]
+            ]
+            t_meta = Table(meta_data, colWidths=[90, 180, 70, 200])
+            t_meta.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8F9FA')),
+                ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#DCDCDC')),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 5),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t_meta)
+            story.append(Spacer(1, 12))
+
+            story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles['Heading2']))
+            chi2_bounds_str = f"{res_data.get('chi2_lower', 0):.6f} / {res_data.get('chi2_upper', 0):.6f}" if res_data.get('chi2_lower', 0) > 0 else "N/A"
+            stat_data = [
+                [Paragraph("Number of Stations:", stat_label_style), str(res_data.get('num_stations', '-')),
+                 Paragraph("Instrument Std Error:", stat_label_style), f"{res_data.get('instrument_std', 0.003)} m/km"],
+                [Paragraph("Number of Observations:", stat_label_style), str(res_data.get('num_obs', '-')),
+                 Paragraph("Number of Unknowns:", stat_label_style), str(res_data.get('num_unknowns', '-'))],
+                [Paragraph("Redundant Observations (DOF):", stat_label_style), str(res_data['dof']),
+                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style), f"{res_data['vTpv']:.4f}"],
+                [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.4f}",
+                 Paragraph("A Posteriori Variance (σ<sub>0</sub><super>2</super>):", stat_label_style), f"{res_data['sigma0_sq']:.6f}"],
+                [Paragraph("Chi-Square Test (5%):", stat_label_style), str(res_data['chi2_status']),
+                 Paragraph("Chi-Square Bounds:", stat_label_style), chi2_bounds_str],
+            ]
+            t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
+            t_stat.setStyle(TableStyle([
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FAFAFA')),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 5),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t_stat)
+            story.append(Spacer(1, 12))
+
+            # --- Table 2: Adjusted Elevations and Error Propagation ---
+            story.append(Paragraph("<b>Adjusted Elevations and Error Propagation (Meters)</b>", styles['Heading2']))
+            stn_df = res_data['stations']
+            stn_headers = [Paragraph(str(col), tbl_header_style) for col in stn_df.columns]
+            stn_rows = []
+            for _, row in stn_df.iterrows():
+                stn_rows.append([
+                    Paragraph(str(row["Station"]), tbl_cell_style),
+                    Paragraph(f"{float(row['Adjusted RL (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['Std Dev (m)']):.6f}", tbl_cell_style),
+                    Paragraph(f"{float(row['95% CI (m)']):.6f}", tbl_cell_style),
+                    Paragraph(str(row["Status"]), tbl_cell_style),
+                ])
+            stn_table_data = [stn_headers] + stn_rows
+            t_stn = Table(stn_table_data, colWidths=[70, 95, 95, 95, 185], repeatRows=1)
+            t_stn.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('TOPPADDING', (0, 0), (-1, -1), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+                ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')])
+            ]))
+            story.append(t_stn)
+            story.append(Spacer(1, 12))
+
+            # --- Table 3: Adjusted Observations and Residuals ---
+            story.append(Paragraph("<b>Adjusted Observations and Residuals</b>", styles['Heading2']))
+            res_df = res_data['residuals']
+            has_bs_fs = res_data.get('has_bs_fs', ('Backsight (m)' in res_df.columns and 'Foresight (m)' in res_df.columns))
+
+            if has_bs_fs:
+                display_cols = ["From", "To", "Backsight (m)", "Foresight (m)", "Diff in Height (m)", "Distance (m)", "StdErr (m)", "Residual (m)"]
+                res_col_widths = [50, 50, 70, 70, 80, 75, 70, 75]
+            else:
+                display_cols = ["From", "To", "Diff in Height (m)", "Distance (m)", "StdErr (m)", "Residual (m)"]
+                res_col_widths = [70, 70, 105, 100, 95, 100]
+
+            res_headers = [Paragraph(col, tbl_header_style) for col in display_cols]
+            res_rows = []
+            for _, row in res_df.iterrows():
+                formatted_row = []
+                for col in display_cols:
+                    if col in ("From", "To"):
+                        formatted_row.append(Paragraph(str(row[col]), tbl_cell_style))
+                    else:
+                        formatted_row.append(Paragraph(f"{float(row[col]):.4f}", tbl_cell_style))
+                res_rows.append(formatted_row)
+
+            res_table_data = [res_headers] + res_rows
+            t_res = Table(res_table_data, colWidths=res_col_widths, repeatRows=1)
+            t_res.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('TOPPADDING', (0, 0), (-1, -1), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+                ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')])
+            ]))
+            story.append(t_res)
+
+            def add_header_footer(canvas, document):
+                canvas.saveState()
+                canvas.setFont('Helvetica', 8)
+                canvas.setFillColor(colors.HexColor('#777777'))
+                canvas.drawString(36, 20, "GEOADJUST Geodetic Network Adjustment Toolkit")
+                canvas.drawRightString(576, 20, f"Page {document.page}")
+                canvas.restoreState()
+
+            doc.build(story, onFirstPage=add_header_footer, onLaterPages=add_header_footer)
+            return pdf_buffer.getvalue()
+
+        pdf_bytes = generate_pdf_report(res, meta)
         out_filename = st.session_state.get("custom_filename_1d", "1D_Adjustment_Report")
 
         st.download_button(
@@ -1584,7 +1761,7 @@ with tab4:
                 st.selectbox("State Selection :", ["Not Applicable"], disabled=True, key="proj_state_disabled")
                 selected_state = None
 
-# Set default parameters in background without UI controls
+        # Set default parameters in background without UI controls
         if is_rso:
             default_rso_preset = "Peninsular Malaysia Geocentric RSO" if proj_region == "Peninsular Malaysia" else "East Malaysia Geocentric RSO"
             if "BRSO" in module_title:
