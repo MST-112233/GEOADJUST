@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import math
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -778,9 +779,6 @@ with tab1:
             )
             use_bs_fs = (input_mode == "🧮 Backsight (BS) & Foresight (FS)")
 
-            # Apply form/editor changes BEFORE their Streamlit widgets are instantiated.
-            # Streamlit forbids changing a widget's session-state key later in the
-            # same script run (StreamlitWidgetAlreadyInstantiatedError).
             pending_next_from = st.session_state.pop("lev_pending_next_from", None)
             if pending_next_from is not None:
                 st.session_state["lev_draft_from"] = pending_next_from
@@ -789,10 +787,8 @@ with tab1:
                 st.session_state["lev_draft_fs"] = ""
                 st.session_state["lev_draft_dh"] = ""
                 st.session_state["lev_draft_dist"] = ""
-                # Refresh edited table after an addition, edit, or deletion.
                 st.session_state.pop("lev_records_editor", None)
 
-            # Persistent draft: the previous To station becomes the next From station.
             if "lev_draft_from" not in st.session_state:
                 st.session_state["lev_draft_from"] = meta["bm_name"]
             if "lev_draft_to" not in st.session_state:
@@ -827,7 +823,6 @@ with tab1:
                         raise ValueError("From Station and To Station must be different.")
 
                     distance = float(dist_text) if dist_text.strip() else 1.0
-                    import math
                     if not math.isfinite(distance) or distance <= 0:
                         raise ValueError("Distance must be a finite number greater than zero.")
 
@@ -839,7 +834,7 @@ with tab1:
                         record = {
                             "From": origin, "To": target,
                             "Backsight (m)": bs_val, "Foresight (m)": fs_val,
-                            "Diff in Height (m)": round(bs_val - fs_val, 4),
+                            "Diff in Height (m)": bs_val - fs_val,
                             "Distance (m)": distance,
                         }
                     else:
@@ -854,7 +849,6 @@ with tab1:
                         }
 
                     st.session_state["manual_records"].append(record)
-                    # Defer widget-state reset until the start of the next run.
                     st.session_state["lev_pending_next_from"] = target
                     st.success(f"Added {origin} → {target}. Next From Station: {target}.")
                     st.rerun()
@@ -867,7 +861,6 @@ with tab1:
                 current = pd.DataFrame(st.session_state["manual_records"])
                 current.insert(0, "Delete", False)
 
-                # Build column config dynamically based on current input mode
                 column_config = {
                     "Delete": st.column_config.CheckboxColumn("Delete", default=False),
                     "From": st.column_config.TextColumn("From Station", required=True),
@@ -893,7 +886,6 @@ with tab1:
                     if st.button("💾 Save Changes / Delete Selected", use_container_width=True, type="primary"):
                         try:
                             revised = []
-                            import math
                             for _, row in edited.iterrows():
                                 if bool(row["Delete"]):
                                     continue
@@ -912,7 +904,7 @@ with tab1:
                                     revised.append({
                                         "From": origin, "To": target,
                                         "Backsight (m)": bs, "Foresight (m)": fs,
-                                        "Diff in Height (m)": round(bs - fs, 4),
+                                        "Diff in Height (m)": bs - fs,
                                         "Distance (m)": distance,
                                     })
                                 else:
@@ -1008,18 +1000,26 @@ with tab1:
             "instrument": "Leica NA320", "observer": auth["username"]
         })
 
+        # Ensure STAR*NET Error Factor bounds format even on cached session results
+        dof_val = res.get("dof", 0)
+        chi2_lo = res.get("chi2_lower", 0.0)
+        chi2_hi = res.get("chi2_upper", 0.0)
+        if dof_val > 0 and chi2_lo > 0 and res.get("chi2_bounds_format") != "error_factor":
+            chi2_lo = math.sqrt(chi2_lo / dof_val)
+            chi2_hi = math.sqrt(chi2_hi / dof_val)
+
         st.markdown("---")
         st.subheader("📊 Adjustment Statistical Summary (StarNet Format)")
         m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Ref Variance (σ₀²)", f"{res['sigma0_sq']:.6f}")
-        m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.5f}")
+        m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.3f}")
         m3.metric("Unknowns", res.get("num_unknowns", "-"))
-        m4.metric("Redundant Obs (DOF)", res["dof"])
+        m4.metric("Redundant Obs (DOF)", dof_val)
         m5.metric("Chi-Square Test (5%)", res["chi2_status"])
-        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.4f}")
+        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.3f}")
 
-        if res.get("chi2_lower", 0) > 0:
-            st.info(f"Chi-Square Bounds (Error Factor): {res['chi2_lower']:.3f} / {res['chi2_upper']:.3f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
+        if chi2_lo > 0:
+            st.info(f"Lower/Upper Bounds (Error Factor): {chi2_lo:.3f} / {chi2_hi:.3f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
 
         col_tbl1, col_tbl2 = st.columns(2)
         with col_tbl1:
@@ -1110,15 +1110,22 @@ with tab1:
             story.append(Spacer(1, 12))
 
             story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles['Heading2']))
-            chi2_bounds_str = f"{res_data.get('chi2_lower', 0):.3f} / {res_data.get('chi2_upper', 0):.3f}" if res_data.get('chi2_lower', 0) > 0 else "N/A"
+            d_dof = res_data.get('dof', 0)
+            c_lo = res_data.get('chi2_lower', 0.0)
+            c_hi = res_data.get('chi2_upper', 0.0)
+            if d_dof > 0 and c_lo > 0 and res_data.get('chi2_bounds_format') != 'error_factor':
+                c_lo = math.sqrt(c_lo / d_dof)
+                c_hi = math.sqrt(c_hi / d_dof)
+
+            chi2_bounds_str = f"{c_lo:.3f} / {c_hi:.3f}" if c_lo > 0 else "N/A"
             stat_data = [
                 [Paragraph("Number of Stations:", stat_label_style), str(res_data.get('num_stations', '-')),
                  Paragraph("Instrument Std Error:", stat_label_style), f"{res_data.get('instrument_std', 0.003)} m/km"],
                 [Paragraph("Number of Observations:", stat_label_style), str(res_data.get('num_obs', '-')),
                  Paragraph("Number of Unknowns:", stat_label_style), str(res_data.get('num_unknowns', '-'))],
-                [Paragraph("Redundant Observations (DOF):", stat_label_style), str(res_data['dof']),
-                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style), f"{res_data['vTpv']:.4f}"],
-                [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.4f}",
+                [Paragraph("Redundant Observations (DOF):", stat_label_style), str(d_dof),
+                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style), f"{res_data['vTpv']:.3f}"],
+                [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.3f}",
                  Paragraph("A Posteriori Variance (σ<sub>0</sub><super>2</super>):", stat_label_style), f"{res_data['sigma0_sq']:.6f}"],
                 [Paragraph("Chi-Square Test (5%):", stat_label_style), str(res_data['chi2_status']),
                  Paragraph("Lower/Upper Bounds:", stat_label_style), chi2_bounds_str],
@@ -1185,7 +1192,10 @@ with tab1:
                     if col in ("From", "To"):
                         formatted_row.append(Paragraph(str(row[col]), tbl_cell_style))
                     else:
-                        formatted_row.append(Paragraph(f"{float(row[col]):.4f}", tbl_cell_style))
+                        num_val = float(row[col])
+                        if abs(num_val) < 0.00005:
+                            num_val = 0.0
+                        formatted_row.append(Paragraph(f"{num_val:.4f}", tbl_cell_style))
                 res_rows.append(formatted_row)
 
             res_table_data = [res_headers] + res_rows
@@ -1761,7 +1771,6 @@ with tab4:
                 st.selectbox("State Selection :", ["Not Applicable"], disabled=True, key="proj_state_disabled")
                 selected_state = None
 
-        # Set default parameters in background without UI controls
         if is_rso:
             default_rso_preset = "Peninsular Malaysia Geocentric RSO" if proj_region == "Peninsular Malaysia" else "East Malaysia Geocentric RSO"
             if "BRSO" in module_title:
