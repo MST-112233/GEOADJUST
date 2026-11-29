@@ -17,20 +17,38 @@ def adjust_1d_network(
 ) -> dict:
     """
     StarNet-Aligned Parametric 1D Least Squares Leveling Network Adjustment Engine.
+    Supports:
+      - From, To, Diff Height (m), Distance (m) [optional]
+      - From, To, Backsight / BS (m), Foresight / FS (m), Distance (m) [optional]
     """
     df = df.copy()
 
     # --- Detect column names ---
-    bs_col = next((c for c in df.columns if 'back' in c.lower() or c.lower() == 'bs'), None)
-    fs_col = next((c for c in df.columns if 'fore' in c.lower() or c.lower() == 'fs'), None)
-    dh_col = next((c for c in df.columns
-                   if 'diff' in c.lower()
-                   or 'dh' in c.lower()
-                   or 'delta' in c.lower()
-                   or ('elev' in c.lower() and 'diff' in c.lower())
-                   or ('height' in c.lower() and 'diff' in c.lower())), None)
-    dist_col = next((c for c in df.columns if 'dist' in c.lower() or c.lower() == 'd'), None)
-    std_col = next((c for c in df.columns if 'std' in c.lower() or 'sigma' in c.lower() or 'error' in c.lower()), None)
+    bs_col = next(
+        (c for c in df.columns if 'back' in str(c).lower() or str(c).lower().strip() in ('bs', 'bs (m)', 'bs(m)')),
+        None
+    )
+    fs_col = next(
+        (c for c in df.columns if 'fore' in str(c).lower() or str(c).lower().strip() in ('fs', 'fs (m)', 'fs(m)')),
+        None
+    )
+    dh_col = next(
+        (c for c in df.columns
+         if 'diff' in str(c).lower()
+         or 'dh' in str(c).lower()
+         or 'delta' in str(c).lower()
+         or ('elev' in str(c).lower() and 'diff' in str(c).lower())
+         or ('height' in str(c).lower() and 'diff' in str(c).lower())),
+        None
+    )
+    dist_col = next(
+        (c for c in df.columns if 'dist' in str(c).lower() or str(c).lower().strip() in ('d', 'd (m)', 'd(m)', 'length', 'len')),
+        None
+    )
+    std_col = next(
+        (c for c in df.columns if 'std' in str(c).lower() or 'sigma' in str(c).lower() or 'error' in str(c).lower()),
+        None
+    )
 
     from_col = df.columns[0]
     to_col = df.columns[1]
@@ -80,6 +98,7 @@ def adjust_1d_network(
     L = pd.to_numeric(df[obs_dh_col], errors='coerce').values.astype(np.float64)
     P = np.eye(num_obs, dtype=np.float64)
     obs_std_errs = np.zeros(num_obs, dtype=np.float64)
+    obs_dists = np.zeros(num_obs, dtype=np.float64)
 
     for i in range(num_obs):
         from_stn = df.iloc[i][from_col]
@@ -102,19 +121,20 @@ def adjust_1d_network(
                 std_m = val / 1000.0
                 obs_std_errs[i] = std_m
                 P[i, i] = 1.0 / (std_m ** 2)
-        elif dist_col and pd.notnull(df.iloc[i][dist_col]):
-            dist_m = float(df.iloc[i][dist_col])
-            if dist_m > 0:
-                dist_km = dist_m / 1000.0
-                std_err = instrument_std * math.sqrt(dist_km)
-                obs_std_errs[i] = std_err
-                P[i, i] = 1.0 / (std_err ** 2)
-            else:
-                obs_std_errs[i] = 1.0
-                P[i, i] = 1.0
+                obs_dists[i] = float(df.iloc[i][dist_col]) if (dist_col and pd.notnull(df.iloc[i][dist_col])) else 1.0
         else:
-            obs_std_errs[i] = 1.0
-            P[i, i] = 1.0
+            # Default Distance = 1.0 m if Distance column is omitted or empty (matches Manual Key-in)
+            dist_m = 1.0
+            if dist_col and pd.notnull(df.iloc[i][dist_col]):
+                parsed_dist = float(df.iloc[i][dist_col])
+                if parsed_dist > 0:
+                    dist_m = parsed_dist
+
+            obs_dists[i] = dist_m
+            dist_km = dist_m / 1000.0
+            std_err = instrument_std * math.sqrt(dist_km)
+            obs_std_errs[i] = std_err
+            P[i, i] = 1.0 / (std_err ** 2)
 
     # --- Form and Solve Normal Equations ---
     N = A.T @ P @ A
@@ -199,7 +219,7 @@ def adjust_1d_network(
             row_dict["Foresight (m)"] = float(np.round(fs_val, 4))
 
         row_dict["Diff in Height (m)"] = float(np.round(df.iloc[i][obs_dh_col], 4))
-        row_dict["Distance (m)"] = float(np.round(float(df.iloc[i][dist_col]), 4)) if dist_col and pd.notnull(df.iloc[i][dist_col]) else 0.0
+        row_dict["Distance (m)"] = float(np.round(obs_dists[i], 4))
         row_dict["StdErr (m)"] = float(np.round(obs_std_errs[i], 4))
         row_dict["Residual (m)"] = res_val
         residuals_list.append(row_dict)
