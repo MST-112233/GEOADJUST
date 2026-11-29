@@ -142,12 +142,12 @@ def adjust_1d_network(
     z_95 = 1.95996
     ci_95_prior = prior_se * z_95
 
-    # --- Chi-Square Test ---
+    # --- Chi-Square Test (STAR*NET Error Factor Bounds Format) ---
     alpha = 0.05
     if dof > 0 and HAS_SCIPY:
-        chi2_lower = float(chi2.ppf(alpha / 2, dof))
-        chi2_upper = float(chi2.ppf(1 - alpha / 2, dof))
-        chi2_status = "Passed" if chi2_lower <= vTpv <= chi2_upper else "Failed"
+        chi2_lower = math.sqrt(float(chi2.ppf(alpha / 2, dof)) / dof)
+        chi2_upper = math.sqrt(float(chi2.ppf(1 - alpha / 2, dof)) / dof)
+        chi2_status = "Passed" if chi2_lower <= sigma0 <= chi2_upper else "Failed"
     else:
         chi2_lower = 0.0
         chi2_upper = 0.0
