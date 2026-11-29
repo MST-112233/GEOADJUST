@@ -38,16 +38,16 @@ def adjust_1d_network(
     # Determine whether valid Backsight & Foresight values were provided
     has_bs_fs = bool(
         bs_col and fs_col
-        and pd.to_numeric(df[bs_col], errors='coerce').notnull().any()
-        and pd.to_numeric(df[fs_col], errors='coerce').notnull().any()
+        and pd.to_numeric(df[bs_col], errors='coerce').notnull().all()
+        and pd.to_numeric(df[fs_col], errors='coerce').notnull().all()
     )
 
-    # --- Compute observed elevation differences ---
-    if dh_col and pd.to_numeric(df[dh_col], errors='coerce').notnull().all():
-        obs_dh_col = dh_col
-    elif has_bs_fs:
+    # --- Compute observed elevation differences (prioritize full-precision BS - FS like STAR*NET) ---
+    if has_bs_fs:
         df['Computed_dH'] = pd.to_numeric(df[bs_col], errors='coerce') - pd.to_numeric(df[fs_col], errors='coerce')
         obs_dh_col = 'Computed_dH'
+    elif dh_col and pd.to_numeric(df[dh_col], errors='coerce').notnull().all():
+        obs_dh_col = dh_col
     else:
         obs_dh_col = df.columns[2]
 
@@ -95,7 +95,7 @@ def adjust_1d_network(
         else:
             L[i] -= bm_height
 
-        # --- StarNet Weight Model ---
+        # --- StarNet Weight Model: StdErr = C * sqrt(D_km) ---
         if std_col and pd.notnull(df.iloc[i][std_col]):
             val = float(df.iloc[i][std_col])
             if val > 0:
@@ -138,15 +138,17 @@ def adjust_1d_network(
     # --- Standard Errors (StarNet Prior Format) ---
     prior_se = np.sqrt(np.diag(Qxx))
 
-    # 95% Confidence Intervals
+    # 95% Confidence Intervals (StarNet z = 1.95996)
     z_95 = 1.95996
     ci_95_prior = prior_se * z_95
 
     # --- Chi-Square Test (STAR*NET Error Factor Bounds Format) ---
     alpha = 0.05
     if dof > 0 and HAS_SCIPY:
-        chi2_lower = math.sqrt(float(chi2.ppf(alpha / 2, dof)) / dof)
-        chi2_upper = math.sqrt(float(chi2.ppf(1 - alpha / 2, dof)) / dof)
+        chi2_raw_lower = float(chi2.ppf(alpha / 2, dof))
+        chi2_raw_upper = float(chi2.ppf(1 - alpha / 2, dof))
+        chi2_lower = math.sqrt(chi2_raw_lower / dof)
+        chi2_upper = math.sqrt(chi2_raw_upper / dof)
         chi2_status = "Passed" if chi2_lower <= sigma0 <= chi2_upper else "Failed"
     else:
         chi2_lower = 0.0
@@ -182,20 +184,24 @@ def adjust_1d_network(
     # ===============================
     residuals_list = []
     for i in range(num_obs):
+        res_val = float(np.round(V[i], 4))
+        if abs(res_val) < 1e-12:
+            res_val = 0.0
+
         row_dict = {
             "From": df.iloc[i][from_col],
             "To": df.iloc[i][to_col],
         }
         if has_bs_fs:
-            bs_val = float(df.iloc[i][bs_col]) if pd.notnull(df.iloc[i].get(bs_col)) else 0.0
-            fs_val = float(df.iloc[i][fs_col]) if pd.notnull(df.iloc[i].get(fs_col)) else 0.0
+            bs_val = float(df.iloc[i][bs_col])
+            fs_val = float(df.iloc[i][fs_col])
             row_dict["Backsight (m)"] = float(np.round(bs_val, 4))
             row_dict["Foresight (m)"] = float(np.round(fs_val, 4))
 
         row_dict["Diff in Height (m)"] = float(np.round(df.iloc[i][obs_dh_col], 4))
         row_dict["Distance (m)"] = float(np.round(float(df.iloc[i][dist_col]), 4)) if dist_col and pd.notnull(df.iloc[i][dist_col]) else 0.0
         row_dict["StdErr (m)"] = float(np.round(obs_std_errs[i], 4))
-        row_dict["Residual (m)"] = float(np.round(V[i], 4))
+        row_dict["Residual (m)"] = res_val
         residuals_list.append(row_dict)
 
     df_residuals = pd.DataFrame(residuals_list)
@@ -212,6 +218,7 @@ def adjust_1d_network(
         "chi2_status": chi2_status,
         "chi2_lower": chi2_lower,
         "chi2_upper": chi2_upper,
+        "chi2_bounds_format": "error_factor",
         "num_stations": num_stations,
         "num_obs": num_obs,
         "num_unknowns": num_unknowns,
