@@ -1,6 +1,3 @@
-
-    
-  
 import io
 import os
 import json
@@ -96,5 +93,5 @@ INACTIVITY_TIMEOUT_HOURS = 2
 # FRONT LOGIN SCREEN
 # =========================================================
 if "app_auth" not in st.session_state:
-    st.session_state["app_auth"] = {
+    st.session_state["app_auth"] = dict(logged_in=False, username="", room_id="", password="")
 
