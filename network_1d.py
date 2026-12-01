@@ -169,7 +169,13 @@ def adjust_1d_network(
         chi2_raw_upper = float(chi2.ppf(1 - alpha / 2, dof))
         chi2_lower = math.sqrt(chi2_raw_lower / dof)
         chi2_upper = math.sqrt(chi2_raw_upper / dof)
-        chi2_status = "Passed" if chi2_lower <= sigma0 <= chi2_upper else "Failed"
+
+        if vTpv < chi2_raw_lower or sigma0 < chi2_lower:
+            chi2_status = "Passed (Over-Consistent)"
+        elif sigma0 <= chi2_upper:
+            chi2_status = "Passed"
+        else:
+            chi2_status = "Failed"
     else:
         chi2_lower = 0.0
         chi2_upper = 0.0
