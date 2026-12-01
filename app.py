@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import math
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
@@ -52,6 +53,116 @@ def format_deg_to_dms_str(deg):
         return ""
     d, m, s = dt.deg_to_dms(deg)
     return f"{d}° {m}' {s:.4f}\""
+
+
+def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
+    """
+    Loads and standardizes 1D leveling CSV/Excel files into clean columns:
+      - From, To, Diff in Height (m), Distance (m)
+      - From, To, Backsight (m), Foresight (m), Diff in Height (m), Distance (m)
+    Automatically detects headerless files even if 'has_header' is checked.
+    """
+    file_bytes = uploaded_file.getvalue()
+    is_csv = uploaded_file.name.lower().endswith(".csv")
+
+    def _read_raw(header_opt):
+        buf = io.BytesIO(file_bytes)
+        if is_csv:
+            return pd.read_csv(buf, header=header_opt)
+        return pd.read_excel(buf, header=header_opt)
+
+    df_raw = _read_raw(0 if has_header else None)
+    df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+
+    # Auto-detect if row 0 is actually data (e.g., column 2 or 3 is numeric)
+    if has_header and len(df_raw.columns) >= 3:
+        col2_str = str(df_raw.columns[2]).strip()
+        try:
+            float(col2_str)
+            df_raw = _read_raw(None)
+            df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+            has_header = False
+        except ValueError:
+            pass
+
+    n_cols = len(df_raw.columns)
+    if n_cols < 3:
+        raise ValueError("File must have at least 3 columns (From, To, Diff Height OR From, To, Backsight, Foresight).")
+
+    # Normalize column names
+    if not has_header:
+        if n_cols >= 5:
+            df_raw = df_raw.iloc[:, :5].copy()
+            df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)", "Distance (m)"]
+        elif n_cols == 4:
+            # Distinguish between [From, To, Diff Height, Distance] and [From, To, BS, FS]
+            col3_vals = pd.to_numeric(df_raw.iloc[:, 3], errors="coerce")
+            if (col3_vals > 10.0).any():
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+            else:
+                df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)"]
+        else:
+            df_raw.columns = ["From", "To", "Diff in Height (m)"]
+    else:
+        cols_lower = [str(c).strip().lower() for c in df_raw.columns]
+        bs_idx = next((i for i, c in enumerate(cols_lower) if "back" in c or c in ("bs", "bs (m)", "bs(m)")), None)
+        fs_idx = next((i for i, c in enumerate(cols_lower) if "fore" in c or c in ("fs", "fs (m)", "fs(m)")), None)
+        dh_idx = next((i for i, c in enumerate(cols_lower) if "diff" in c or "dh" in c or "delta" in c or ("height" in c and "diff" in c)), None)
+        dist_idx = next((i for i, c in enumerate(cols_lower) if "dist" in c or c in ("d", "d (m)", "d(m)", "length", "len")), None)
+        from_idx = next((i for i, c in enumerate(cols_lower) if "from" in c or "stn1" in c or "start" in c), 0)
+        to_idx = next((i for i, c in enumerate(cols_lower) if c == "to" or "to " in c or "stn2" in c or "end" in c), 1)
+
+        if bs_idx is not None and fs_idx is not None:
+            clean_df = pd.DataFrame({
+                "From": df_raw.iloc[:, from_idx].astype(str).str.strip(),
+                "To": df_raw.iloc[:, to_idx].astype(str).str.strip(),
+                "Backsight (m)": pd.to_numeric(df_raw.iloc[:, bs_idx], errors="coerce"),
+                "Foresight (m)": pd.to_numeric(df_raw.iloc[:, fs_idx], errors="coerce"),
+            })
+            if dist_idx is not None:
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+            else:
+                clean_df["Distance (m)"] = 1.0
+            df_raw = clean_df
+        elif dh_idx is not None:
+            clean_df = pd.DataFrame({
+                "From": df_raw.iloc[:, from_idx].astype(str).str.strip(),
+                "To": df_raw.iloc[:, to_idx].astype(str).str.strip(),
+                "Diff in Height (m)": pd.to_numeric(df_raw.iloc[:, dh_idx], errors="coerce"),
+            })
+            if dist_idx is not None:
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+            else:
+                clean_df["Distance (m)"] = 1.0
+            df_raw = clean_df
+        else:
+            # Positional fallback if custom header names were used
+            if n_cols >= 5:
+                df_raw = df_raw.iloc[:, :5].copy()
+                df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)", "Distance (m)"]
+            elif n_cols == 4:
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+            else:
+                df_raw.columns = ["From", "To", "Diff in Height (m)"]
+
+    # Final standardization & numeric cleanup
+    df_raw["From"] = df_raw["From"].astype(str).str.strip()
+    df_raw["To"] = df_raw["To"].astype(str).str.strip()
+
+    if "Backsight (m)" in df_raw.columns and "Foresight (m)" in df_raw.columns:
+        df_raw["Backsight (m)"] = pd.to_numeric(df_raw["Backsight (m)"], errors="coerce")
+        df_raw["Foresight (m)"] = pd.to_numeric(df_raw["Foresight (m)"], errors="coerce")
+        df_raw["Diff in Height (m)"] = df_raw["Backsight (m)"] - df_raw["Foresight (m)"]
+    elif "Diff in Height (m)" in df_raw.columns:
+        df_raw["Diff in Height (m)"] = pd.to_numeric(df_raw["Diff in Height (m)"], errors="coerce")
+
+    if "Distance (m)" not in df_raw.columns:
+        df_raw["Distance (m)"] = 1.0
+    else:
+        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce").fillna(1.0)
+
+    df_raw = df_raw.dropna(subset=["From", "To", "Diff in Height (m)"]).reset_index(drop=True)
+    return df_raw
 
 
 # --- 1. Page Configuration ---
@@ -666,6 +777,16 @@ tab1, tab2, tab3, tab4 = st.tabs([
 with tab1:
     st.header("📏 1D Leveling Network Adjustment")
 
+    if "proj_meta" not in st.session_state:
+        st.session_state["proj_meta"] = {
+            "name": "Jalan Contoh 2025",
+            "date": datetime.now().date(),
+            "instrument": "Leica NA320",
+            "observer": auth["username"],
+            "bm_name": "BM1",
+            "bm_height": 100.0000
+        }
+
     input_method = st.radio(
         "Select Data Input Method:",
         ["📁 Upload CSV / Excel File", "✍️ Manual Key-in"],
@@ -677,45 +798,119 @@ with tab1:
     df_input = None
 
     if input_method == "📁 Upload CSV / Excel File":
+        # --- Example Data Input Guide & Sample Downloads ---
+        with st.expander("📖 Example Data Input Formats & Sample Templates (.csv / .xlsx)", expanded=False):
+            st.markdown("Your `.csv` or `.xlsx` file can follow either of the two formats below (`Distance (m)` is optional; if omitted, `1.0 m` is used):")
+            ex_col1, ex_col2 = st.columns(2)
+
+            sample_dh_df = pd.DataFrame([
+                {"From": "BM1", "To": "CP01", "Diff Height (m)": -0.4525, "Distance (m)": 32.1500},
+                {"From": "CP01", "To": "CP02", "Diff Height (m)": -0.9941, "Distance (m)": 52.1330},
+                {"From": "CP02", "To": "BM1", "Diff Height (m)": 1.4469, "Distance (m)": 48.2000},
+            ])
+            sample_bsfs_df = pd.DataFrame([
+                {"From": "BM1", "To": "CP01", "Backsight (m)": 1.1240, "Foresight (m)": 1.5765, "Distance (m)": 32.1500},
+                {"From": "CP01", "To": "CP02", "Backsight (m)": 0.8920, "Foresight (m)": 1.8861, "Distance (m)": 52.1330},
+                {"From": "CP02", "To": "BM1", "Backsight (m)": 2.1050, "Foresight (m)": 0.6581, "Distance (m)": 48.2000},
+            ])
+
+            with ex_col1:
+                st.markdown("**Format 1: Elevation Difference (`From, To, Diff Height (m), Distance (m) [Optional]`)**")
+                st.dataframe(sample_dh_df, use_container_width=True, hide_index=True)
+                b_dh1, b_dh2 = st.columns(2)
+                with b_dh1:
+                    st.download_button(
+                        "⬇️ Sample dH (.csv)",
+                        data=sample_dh_df.to_csv(index=False).encode("utf-8"),
+                        file_name="Sample_1D_DiffHeight.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="dl_sample_dh_csv"
+                    )
+                with b_dh2:
+                    buf_dh_xlsx = io.BytesIO()
+                    with pd.ExcelWriter(buf_dh_xlsx, engine="openpyxl") as writer:
+                        sample_dh_df.to_excel(writer, index=False, sheet_name="Leveling_dH")
+                    st.download_button(
+                        "⬇️ Sample dH (.xlsx)",
+                        data=buf_dh_xlsx.getvalue(),
+                        file_name="Sample_1D_DiffHeight.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_sample_dh_xlsx"
+                    )
+
+            with ex_col2:
+                st.markdown("**Format 2: Backsight & Foresight (`From, To, Backsight / BS (m), Foresight / FS (m), Distance (m) [Optional]`)**")
+                st.dataframe(sample_bsfs_df, use_container_width=True, hide_index=True)
+                b_bs1, b_bs2 = st.columns(2)
+                with b_bs1:
+                    st.download_button(
+                        "⬇️ Sample BS/FS (.csv)",
+                        data=sample_bsfs_df.to_csv(index=False).encode("utf-8"),
+                        file_name="Sample_1D_BS_FS.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key="dl_sample_bsfs_csv"
+                    )
+                with b_bs2:
+                    buf_bs_xlsx = io.BytesIO()
+                    with pd.ExcelWriter(buf_bs_xlsx, engine="openpyxl") as writer:
+                        sample_bsfs_df.to_excel(writer, index=False, sheet_name="Leveling_BS_FS")
+                    st.download_button(
+                        "⬇️ Sample BS/FS (.xlsx)",
+                        data=buf_bs_xlsx.getvalue(),
+                        file_name="Sample_1D_BS_FS.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_sample_bsfs_xlsx"
+                    )
+
+        # --- Project Information (Matches Manual Key-in PDF Report Header) ---
+        st.subheader("📝 Project & Benchmark Settings")
+        meta = st.session_state["proj_meta"]
+        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+        with col_m1:
+            upl_proj_name = st.text_input("Project Name", value=meta["name"], key="1d_upl_pname")
+        with col_m2:
+            upl_proj_date = st.date_input("Date", value=meta["date"], key="1d_upl_pdate")
+        with col_m3:
+            upl_proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="1d_upl_pinst")
+        with col_m4:
+            upl_proj_obs = st.text_input("Observer", value=meta["observer"], key="1d_upl_pobs")
+
         col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
         with col_cfg1:
-            bm_name = st.text_input("Fixed Benchmark Station Name", value="BM1", key="1d_bm_name_upl")
+            bm_name = st.text_input("Fixed Benchmark Station Name", value=meta.get("bm_name", "BM1"), key="1d_bm_name_upl")
             has_header = st.checkbox("File contains a header row", value=True, key="1d_header")
         with col_cfg2:
-            bm_height = st.number_input("Benchmark Known RL (m)", value=100.0000, step=0.0001, format="%.4f", key="1d_bm_height_upl")
+            bm_height = st.number_input("Benchmark Known RL (m)", value=float(meta.get("bm_height", 100.0000)), step=0.0001, format="%.4f", key="1d_bm_height_upl")
             instrument_std_1d = st.number_input("Instrument Std Error (m/km)", value=0.003, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/km. Used to compute observation weights: StdErr = C × √(D_km)")
         with col_cfg3:
-            custom_filename = st.text_input("Output Filename Base", value="1D_Adjustment_Report", key="1d_out_name_upl")
+            custom_filename = st.text_input("Output Filename Base", value=f"1D_Report_{upl_proj_name.replace(' ', '_')}", key="1d_out_name_upl")
 
         uploaded_file = st.file_uploader("Upload Leveling File (.csv or .xlsx)", type=["csv", "xlsx"], key="1d_file_uploader")
 
         if uploaded_file is not None:
             try:
-                if uploaded_file.name.endswith(".csv"):
-                    df_input = pd.read_csv(uploaded_file, header=0 if has_header else None)
-                else:
-                    df_input = pd.read_excel(uploaded_file, header=0 if has_header else None)
+                df_input = parse_1d_uploaded_file(uploaded_file, has_header=has_header)
 
-                # Auto-detect whether file contains BS/FS or direct dH
-                has_bs = any('back' in c.lower() or c.lower() == 'bs' for c in df_input.columns)
-                has_fs = any('fore' in c.lower() or c.lower() == 'fs' for c in df_input.columns)
-                has_dh = any('diff' in c.lower() or 'dh' in c.lower() or ('elev' in c.lower() and 'diff' in c.lower()) for c in df_input.columns)
+                st.subheader(f"📋 Input Data Preview ({len(df_input)} Observations)")
+                preview_cfg = {
+                    "Diff in Height (m)": st.column_config.NumberColumn("Diff in Height (m)", format="%.4f"),
+                    "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
+                }
+                if "Backsight (m)" in df_input.columns:
+                    preview_cfg["Backsight (m)"] = st.column_config.NumberColumn("Backsight (m)", format="%.4f")
+                if "Foresight (m)" in df_input.columns:
+                    preview_cfg["Foresight (m)"] = st.column_config.NumberColumn("Foresight (m)", format="%.4f")
 
-                if not has_header or len(df_input.columns) < 3:
-                    # No header: infer format from number of columns
-                    n_cols = len(df_input.columns)
-                    if n_cols >= 5:
-                        rename_map = {0: "From", 1: "To", 2: "Backsight (m)", 3: "Foresight (m)", 4: "Distance (m)"}
-                    elif n_cols == 4:
-                        rename_map = {0: "From", 1: "To", 2: "Diff in Height (m)", 3: "Distance (m)"}
-                    else:
-                        rename_map = {i: ["From", "To", "Diff in Height (m)"][i] for i in range(min(n_cols, 3))}
-                    df_input = df_input.rename(columns=rename_map)
-                elif not (has_bs and has_fs) and not has_dh:
-                    st.warning("Could not detect Backsight/Foresight or Diff in Height columns. Expected columns: From, To, Backsight (m), Foresight (m), Distance (m) OR From, To, Diff in Height (m), Distance (m).")
-
-                st.subheader("📋 Input Data Preview")
-                st.dataframe(df_input.head(10), use_container_width=True)
+                st.dataframe(
+                    df_input,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config=preview_cfg
+                )
 
             except Exception as e:
                 st.error(f"Data loading error: {e}")
@@ -725,15 +920,6 @@ with tab1:
             st.session_state["wizard_step"] = 1
         if "manual_records" not in st.session_state:
             st.session_state["manual_records"] = []
-        if "proj_meta" not in st.session_state:
-            st.session_state["proj_meta"] = {
-                "name": "Jalan Contoh 2025",
-                "date": datetime.now().date(),
-                "instrument": "Leica NA320",
-                "observer": auth["username"],
-                "bm_name": "BM1",
-                "bm_height": 100.0000
-            }
 
         step = st.session_state["wizard_step"]
         st.markdown(f"### 🧙‍♂️ Wizard Step {step} of 3")
@@ -768,7 +954,6 @@ with tab1:
             meta = st.session_state["proj_meta"]
             st.info(f"Project: **{meta['name']}** | Benchmark: **{meta['bm_name']} ({meta['bm_height']:.4f} m)**")
 
-            # --- Select observation input mode ---
             input_mode = st.radio(
                 "Select observation input mode:",
                 ["🧮 Backsight (BS) & Foresight (FS)", "📐 Direct Difference in Height (dH)"],
@@ -778,9 +963,6 @@ with tab1:
             )
             use_bs_fs = (input_mode == "🧮 Backsight (BS) & Foresight (FS)")
 
-            # Apply form/editor changes BEFORE their Streamlit widgets are instantiated.
-            # Streamlit forbids changing a widget's session-state key later in the
-            # same script run (StreamlitWidgetAlreadyInstantiatedError).
             pending_next_from = st.session_state.pop("lev_pending_next_from", None)
             if pending_next_from is not None:
                 st.session_state["lev_draft_from"] = pending_next_from
@@ -789,10 +971,8 @@ with tab1:
                 st.session_state["lev_draft_fs"] = ""
                 st.session_state["lev_draft_dh"] = ""
                 st.session_state["lev_draft_dist"] = ""
-                # Refresh edited table after an addition, edit, or deletion.
                 st.session_state.pop("lev_records_editor", None)
 
-            # Persistent draft: the previous To station becomes the next From station.
             if "lev_draft_from" not in st.session_state:
                 st.session_state["lev_draft_from"] = meta["bm_name"]
             if "lev_draft_to" not in st.session_state:
@@ -827,7 +1007,6 @@ with tab1:
                         raise ValueError("From Station and To Station must be different.")
 
                     distance = float(dist_text) if dist_text.strip() else 1.0
-                    import math
                     if not math.isfinite(distance) or distance <= 0:
                         raise ValueError("Distance must be a finite number greater than zero.")
 
@@ -839,7 +1018,7 @@ with tab1:
                         record = {
                             "From": origin, "To": target,
                             "Backsight (m)": bs_val, "Foresight (m)": fs_val,
-                            "Diff in Height (m)": round(bs_val - fs_val, 4),
+                            "Diff in Height (m)": bs_val - fs_val,
                             "Distance (m)": distance,
                         }
                     else:
@@ -854,7 +1033,6 @@ with tab1:
                         }
 
                     st.session_state["manual_records"].append(record)
-                    # Defer widget-state reset until the start of the next run.
                     st.session_state["lev_pending_next_from"] = target
                     st.success(f"Added {origin} → {target}. Next From Station: {target}.")
                     st.rerun()
@@ -867,7 +1045,6 @@ with tab1:
                 current = pd.DataFrame(st.session_state["manual_records"])
                 current.insert(0, "Delete", False)
 
-                # Build column config dynamically based on current input mode
                 column_config = {
                     "Delete": st.column_config.CheckboxColumn("Delete", default=False),
                     "From": st.column_config.TextColumn("From Station", required=True),
@@ -893,7 +1070,6 @@ with tab1:
                     if st.button("💾 Save Changes / Delete Selected", use_container_width=True, type="primary"):
                         try:
                             revised = []
-                            import math
                             for _, row in edited.iterrows():
                                 if bool(row["Delete"]):
                                     continue
@@ -912,7 +1088,7 @@ with tab1:
                                     revised.append({
                                         "From": origin, "To": target,
                                         "Backsight (m)": bs, "Foresight (m)": fs,
-                                        "Diff in Height (m)": round(bs - fs, 4),
+                                        "Diff in Height (m)": bs - fs,
                                         "Distance (m)": distance,
                                     })
                                 else:
@@ -990,6 +1166,15 @@ with tab1:
         if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True):
             with st.spinner("Computing Least Squares Adjustment..."):
                 try:
+                    st.session_state["proj_meta"] = {
+                        "name": st.session_state.get("1d_upl_pname", "Jalan Contoh 2025"),
+                        "date": st.session_state.get("1d_upl_pdate", datetime.now().date()),
+                        "instrument": st.session_state.get("1d_upl_pinst", "Leica NA320"),
+                        "observer": st.session_state.get("1d_upl_pobs", auth["username"]),
+                        "bm_name": bm_name,
+                        "bm_height": bm_height,
+                        "instrument_std": instrument_std_1d,
+                    }
                     res = adjust_1d_network(df_input, bm_name, bm_height, instrument_std=instrument_std_1d)
                     st.session_state["results_1d"] = res
                     st.session_state["custom_filename_1d"] = custom_filename
@@ -1008,26 +1193,60 @@ with tab1:
             "instrument": "Leica NA320", "observer": auth["username"]
         })
 
+        # Ensure STAR*NET Error Factor bounds format even on cached session results
+        dof_val = res.get("dof", 0)
+        chi2_lo = res.get("chi2_lower", 0.0)
+        chi2_hi = res.get("chi2_upper", 0.0)
+        if dof_val > 0 and chi2_lo > 0 and res.get("chi2_bounds_format") != "error_factor":
+            chi2_lo = math.sqrt(chi2_lo / dof_val)
+            chi2_hi = math.sqrt(chi2_hi / dof_val)
+
         st.markdown("---")
         st.subheader("📊 Adjustment Statistical Summary (StarNet Format)")
-        m1, m2, m3, m4, m5 = st.columns(5)
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Ref Variance (σ₀²)", f"{res['sigma0_sq']:.6f}")
-        m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.5f}")
-        m3.metric("Redundancy (DOF)", res["dof"])
-        m4.metric("Chi-Square Test (5%)", res["chi2_status"])
-        m5.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.4f}")
+        m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.3f}")
+        m3.metric("Unknowns", res.get("num_unknowns", "-"))
+        m4.metric("Redundant Obs (DOF)", dof_val)
+        m5.metric("Chi-Square Test (5%)", res["chi2_status"])
+        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.3f}")
 
-        if res.get("chi2_lower", 0) > 0:
-            st.info(f"Chi-Square Bounds: {res['chi2_lower']:.6f} / {res['chi2_upper']:.6f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
+        if chi2_lo > 0:
+            st.info(f"Lower/Upper Bounds (Error Factor): {chi2_lo:.3f} / {chi2_hi:.3f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
 
         col_tbl1, col_tbl2 = st.columns(2)
         with col_tbl1:
             st.subheader("📍 Adjusted Elevations & Error Propagation")
-            st.dataframe(res["stations"], use_container_width=True, hide_index=True)
+            st.dataframe(
+                res["stations"],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Adjusted RL (m)": st.column_config.NumberColumn("Adjusted RL (m)", format="%.4f"),
+                    "Std Dev (m)": st.column_config.NumberColumn("Std Dev (m)", format="%.6f"),
+                    "95% CI (m)": st.column_config.NumberColumn("95% CI (m)", format="%.6f"),
+                }
+            )
 
         with col_tbl2:
             st.subheader("📏 Adjusted Observations & Residuals")
-            st.dataframe(res["residuals"], use_container_width=True, hide_index=True)
+            res_col_cfg = {
+                "Diff in Height (m)": st.column_config.NumberColumn("Diff in Height (m)", format="%.4f"),
+                "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
+                "StdErr (m)": st.column_config.NumberColumn("StdErr (m)", format="%.4f"),
+                "Residual (m)": st.column_config.NumberColumn("Residual (m)", format="%.4f"),
+            }
+            if "Backsight (m)" in res["residuals"].columns:
+                res_col_cfg["Backsight (m)"] = st.column_config.NumberColumn("Backsight (m)", format="%.4f")
+            if "Foresight (m)" in res["residuals"].columns:
+                res_col_cfg["Foresight (m)"] = st.column_config.NumberColumn("Foresight (m)", format="%.4f")
+
+            st.dataframe(
+                res["residuals"],
+                use_container_width=True,
+                hide_index=True,
+                column_config=res_col_cfg
+            )
 
         st.markdown("---")
         
@@ -1050,92 +1269,142 @@ with tab1:
                 'ReportSubtitle', parent=styles['Normal'], fontSize=9,
                 textColor=colors.HexColor('#555555'), alignment=1, spaceAfter=12
             )
+            stat_label_style = ParagraphStyle(
+                'StatLabel', parent=styles['Normal'], fontSize=9, leading=11
+            )
+            tbl_header_style = ParagraphStyle(
+                'TblHeader', parent=styles['Normal'], fontSize=8.5, leading=10,
+                textColor=colors.whitesmoke, alignment=1, fontName='Helvetica-Bold'
+            )
+            tbl_cell_style = ParagraphStyle(
+                'TblCell', parent=styles['Normal'], fontSize=8.5, leading=10,
+                alignment=1
+            )
 
             story.append(Paragraph("GEOADJUST — 1D Levelling Adjustment Report", title_style))
             story.append(Paragraph("Geodetic Network Least Squares Adjustment System (StarNet-Aligned Model)", subtitle_style))
             story.append(Spacer(1, 8))
 
             meta_data = [
-                [Paragraph("<b>Project Name:</b>", styles['Normal']), Paragraph(str(project_meta.get('name', '-')), styles['Normal']),
-                 Paragraph("<b>Date:</b>", styles['Normal']), Paragraph(str(project_meta.get('date', '-')), styles['Normal'])],
-                [Paragraph("<b>Instrument:</b>", styles['Normal']), Paragraph(str(project_meta.get('instrument', '-')), styles['Normal']),
-                 Paragraph("<b>Observer:</b>", styles['Normal']), Paragraph(str(project_meta.get('observer', '-')), styles['Normal'])]
+                [Paragraph("<b>Project Name:</b>", stat_label_style), Paragraph(str(project_meta.get('name', '-')), stat_label_style),
+                 Paragraph("<b>Date:</b>", stat_label_style), Paragraph(str(project_meta.get('date', '-')), stat_label_style)],
+                [Paragraph("<b>Instrument:</b>", stat_label_style), Paragraph(str(project_meta.get('instrument', '-')), stat_label_style),
+                 Paragraph("<b>Observer:</b>", stat_label_style), Paragraph(str(project_meta.get('observer', '-')), stat_label_style)]
             ]
             t_meta = Table(meta_data, colWidths=[90, 180, 70, 200])
             t_meta.setStyle(TableStyle([
-                ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F8F9FA')),
-                ('BOX', (0,0), (-1,-1), 1, colors.HexColor('#DCDCDC')),
-                ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
-                ('PADDING', (0,0), (-1,-1), 5),
-                ('FONTSIZE', (0,0), (-1,-1), 9),
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8F9FA')),
+                ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#DCDCDC')),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 5),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
             ]))
             story.append(t_meta)
             story.append(Spacer(1, 12))
 
             story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles['Heading2']))
-            chi2_bounds_str = f"{res_data.get('chi2_lower', 0):.6f} / {res_data.get('chi2_upper', 0):.6f}" if res_data.get('chi2_lower', 0) > 0 else "N/A"
+            d_dof = res_data.get('dof', 0)
+            c_lo = res_data.get('chi2_lower', 0.0)
+            c_hi = res_data.get('chi2_upper', 0.0)
+            if d_dof > 0 and c_lo > 0 and res_data.get('chi2_bounds_format') != 'error_factor':
+                c_lo = math.sqrt(c_lo / d_dof)
+                c_hi = math.sqrt(c_hi / d_dof)
+
+            chi2_bounds_str = f"{c_lo:.3f} / {c_hi:.3f}" if c_lo > 0 else "N/A"
             stat_data = [
-                ["Number of Stations:", str(res_data.get('num_stations', '-')),
-                 Paragraph("Instrument Std Error:", styles["Normal"]), f"{res_data.get('instrument_std', 0.003)} m/km"],
-                ["Number of Observations:", str(res_data.get('num_obs', '-')),
-                 "Redundant Observations (DOF):", str(res_data['dof'])],
-                ["Sum Sq of StdRes (vᵀPv):", f"{res_data['vTpv']:.4f}",
-                 Paragraph("Error Factor (σ₀):", styles["Normal"]), f"{res_data['sigma0']:.4f}"],
-                [Paragraph("A Posteriori Variance (σ₀²):", styles["Normal"]), f"{res_data['sigma0_sq']:.6f}",
-                 "Chi-Square Test (5%):", str(res_data['chi2_status'])],
-                ["Chi-Square Bounds:", chi2_bounds_str, "", ""],
+                [Paragraph("Number of Stations:", stat_label_style), str(res_data.get('num_stations', '-')),
+                 Paragraph("Instrument Std Error:", stat_label_style), f"{res_data.get('instrument_std', 0.003)} m/km"],
+                [Paragraph("Number of Observations:", stat_label_style), str(res_data.get('num_obs', '-')),
+                 Paragraph("Number of Unknowns:", stat_label_style), str(res_data.get('num_unknowns', '-'))],
+                [Paragraph("Redundant Observations (DOF):", stat_label_style), str(d_dof),
+                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style), f"{res_data['vTpv']:.3f}"],
+                [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.3f}",
+                 Paragraph("A Posteriori Variance (σ<sub>0</sub><super>2</super>):", stat_label_style), f"{res_data['sigma0_sq']:.6f}"],
+                [Paragraph("Chi-Square Test (5%):", stat_label_style), str(res_data['chi2_status']),
+                 Paragraph("Lower/Upper Bounds:", stat_label_style), chi2_bounds_str],
             ]
-            t_stat = Table(stat_data, colWidths=[140, 130, 140, 130])
+            t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
             t_stat.setStyle(TableStyle([
-                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#DCDCDC')),
-                ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#FAFAFA')),
-                ('PADDING', (0,0), (-1,-1), 5),
-                ('FONTSIZE', (0,0), (-1,-1), 9),
-            ]))
-            # Highlight the Chi-Square result only (column 4, row 4).
-            chi2_status = str(res_data['chi2_status']).strip().lower()
-            chi2_color = colors.black
-            if chi2_status.startswith('passed'):
-                chi2_color = colors.HexColor('#008000')
-            elif chi2_status.startswith('failed'):
-                chi2_color = colors.HexColor('#FF0000')
-            t_stat.setStyle(TableStyle([
-                ('FONTNAME', (3, 3), (3, 3), 'Helvetica-Bold'),
-                ('TEXTCOLOR', (3, 3), (3, 3), chi2_color),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FAFAFA')),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('PADDING', (0, 0), (-1, -1), 5),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
             ]))
             story.append(t_stat)
             story.append(Spacer(1, 12))
 
+            # --- Table 2: Adjusted Elevations and Error Propagation ---
             story.append(Paragraph("<b>Adjusted Elevations and Error Propagation (Meters)</b>", styles['Heading2']))
             stn_df = res_data['stations']
-            stn_table_data = [list(stn_df.columns)] + stn_df.values.tolist()
-            t_stn = Table(stn_table_data, colWidths=[60, 80, 80, 80, 70, 80, 80])
+            stn_headers = [Paragraph(str(col), tbl_header_style) for col in stn_df.columns]
+            stn_rows = []
+            for _, row in stn_df.iterrows():
+                stn_rows.append([
+                    Paragraph(str(row["Station"]), tbl_cell_style),
+                    Paragraph(f"{float(row['Adjusted RL (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['Std Dev (m)']):.6f}", tbl_cell_style),
+                    Paragraph(f"{float(row['95% CI (m)']):.6f}", tbl_cell_style),
+                    Paragraph(str(row["Status"]), tbl_cell_style),
+                ])
+            stn_table_data = [stn_headers] + stn_rows
+            t_stn = Table(stn_table_data, colWidths=[70, 95, 95, 95, 185], repeatRows=1)
             t_stn.setStyle(TableStyle([
-                ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E88E5')),
-                ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
-                ('ALIGN', (0,0), (-1,-1), 'CENTER'),
-                ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
-                ('BOTTOMPADDING', (0,0), (-1,0), 5),
-                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#DCDCDC')),
-                ('FONTSIZE', (0,0), (-1,-1), 9),
-                ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#F9F9F9')])
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('TOPPADDING', (0, 0), (-1, -1), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+                ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')])
             ]))
             story.append(t_stn)
             story.append(Spacer(1, 12))
 
+            # --- Table 3: Adjusted Observations and Residuals ---
             story.append(Paragraph("<b>Adjusted Observations and Residuals</b>", styles['Heading2']))
             res_df = res_data['residuals']
-            res_table_data = [list(res_df.columns)] + res_df.values.tolist()
-            t_res = Table(res_table_data, colWidths=[50, 50, 50, 50, 50, 55, 55, 55, 55, 50, 35])
+            has_bs_fs = res_data.get('has_bs_fs', ('Backsight (m)' in res_df.columns and 'Foresight (m)' in res_df.columns))
+
+            if has_bs_fs:
+                display_cols = ["From", "To", "Backsight (m)", "Foresight (m)", "Diff in Height (m)", "Distance (m)", "StdErr (m)", "Residual (m)"]
+                res_col_widths = [50, 50, 70, 70, 80, 75, 70, 75]
+            else:
+                display_cols = ["From", "To", "Diff in Height (m)", "Distance (m)", "StdErr (m)", "Residual (m)"]
+                res_col_widths = [70, 70, 105, 100, 95, 100]
+
+            res_headers = [Paragraph(col, tbl_header_style) for col in display_cols]
+            res_rows = []
+            for _, row in res_df.iterrows():
+                formatted_row = []
+                for col in display_cols:
+                    if col in ("From", "To"):
+                        formatted_row.append(Paragraph(str(row[col]), tbl_cell_style))
+                    else:
+                        num_val = float(row[col])
+                        if abs(num_val) < 0.00005:
+                            num_val = 0.0
+                        formatted_row.append(Paragraph(f"{num_val:.4f}", tbl_cell_style))
+                res_rows.append(formatted_row)
+
+            res_table_data = [res_headers] + res_rows
+            t_res = Table(res_table_data, colWidths=res_col_widths, repeatRows=1)
             t_res.setStyle(TableStyle([
-                ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#1E88E5')),
-                ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
-                ('ALIGN', (0,0), (-1,-1), 'CENTER'),
-                ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
-                ('BOTTOMPADDING', (0,0), (-1,0), 5),
-                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#DCDCDC')),
-                ('FONTSIZE', (0,0), (-1,-1), 8),
-                ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, colors.HexColor('#F9F9F9')])
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('TOPPADDING', (0, 0), (-1, -1), 5),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+                ('LEFTPADDING', (0, 0), (-1, -1), 4),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')])
             ]))
             story.append(t_res)
 
@@ -1695,7 +1964,6 @@ with tab4:
                 st.selectbox("State Selection :", ["Not Applicable"], disabled=True, key="proj_state_disabled")
                 selected_state = None
 
-# Set default parameters in background without UI controls
         if is_rso:
             default_rso_preset = "Peninsular Malaysia Geocentric RSO" if proj_region == "Peninsular Malaysia" else "East Malaysia Geocentric RSO"
             if "BRSO" in module_title:
