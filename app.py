@@ -93,12 +93,7 @@ INACTIVITY_TIMEOUT_HOURS = 2
 # FRONT LOGIN SCREEN
 # =========================================================
 if "app_auth" not in st.session_state:
-    st.session_state["app_auth"] = {
-        "logged_in": False,
-        "username": "",
-        "room_id": "",
-        "password": ""
-    }
+    st.session_state["app_auth"] = dict(logged_in=False, username="", room_id="", password="")
 
 auth = st.session_state["app_auth"]
 
@@ -1092,6 +1087,7 @@ with tab1:
                 ('PADDING', (0,0), (-1,-1), 5),
                 ('FONTSIZE', (0,0), (-1,-1), 9),
             ]))
+            # Highlight the Chi-Square result only (column 4, row 4).
             chi2_status = str(res_data['chi2_status']).strip().lower()
             chi2_color = colors.black
             if chi2_status.startswith('passed'):
