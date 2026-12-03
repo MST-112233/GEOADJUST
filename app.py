@@ -55,7 +55,7 @@ def format_deg_to_dms_str(deg):
     return f"{d}° {m}' {s:.4f}\""
 
 
-def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
+def parse_1d_uploaded_file(uploaded_file, has_header: bool, four_col_format="BS/FS") -> pd.DataFrame:
     """
     Loads and standardizes 1D leveling CSV/Excel files into clean columns:
       - From, To, Diff in Height (m), Distance (m)
@@ -72,7 +72,7 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
         return pd.read_excel(buf, header=header_opt)
 
     df_raw = _read_raw(0 if has_header else None)
-    df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+    df_raw = df_raw.dropna(how="all")
 
     # Auto-detect if row 0 is actually data (e.g., column 2 or 3 is numeric)
     if has_header and len(df_raw.columns) >= 3:
@@ -80,7 +80,7 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
         try:
             float(col2_str)
             df_raw = _read_raw(None)
-            df_raw = df_raw.dropna(how="all").dropna(axis=1, how="all")
+            df_raw = df_raw.dropna(how="all")
             has_header = False
         except ValueError:
             pass
@@ -97,8 +97,8 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
         elif n_cols == 4:
             # Distinguish between [From, To, Diff Height, Distance] and [From, To, BS, FS]
             col3_vals = pd.to_numeric(df_raw.iloc[:, 3], errors="coerce")
-            if (col3_vals > 10.0).any():
-                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+            if four_col_format == "dH + Distance":
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"] if four_col_format == "dH + Distance" else ["From", "To", "Backsight (m)", "Foresight (m)"]
             else:
                 df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)"]
         else:
@@ -112,6 +112,8 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
         from_idx = next((i for i, c in enumerate(cols_lower) if "from" in c or "stn1" in c or "start" in c), 0)
         to_idx = next((i for i, c in enumerate(cols_lower) if c == "to" or "to " in c or "stn2" in c or "end" in c), 1)
 
+        optional_cols = {"Setups": next((i for i,c in enumerate(cols_lower) if c in ("setups", "number of setups", "setup count")), None), "StdErr (mm)": next((i for i,c in enumerate(cols_lower) if ("std" in c or "sigma" in c or "error" in c) and "(m)" not in c), None)}
+        extras = {k: pd.to_numeric(df_raw.iloc[:, i], errors="coerce") for k,i in optional_cols.items() if i is not None}
         if bs_idx is not None and fs_idx is not None:
             clean_df = pd.DataFrame({
                 "From": df_raw.iloc[:, from_idx].astype(str).str.strip(),
@@ -120,9 +122,9 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
                 "Foresight (m)": pd.to_numeric(df_raw.iloc[:, fs_idx], errors="coerce"),
             })
             if dist_idx is not None:
-                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce")
             else:
-                clean_df["Distance (m)"] = 1.0
+                clean_df["Distance (m)"] = float("nan")
             df_raw = clean_df
         elif dh_idx is not None:
             clean_df = pd.DataFrame({
@@ -131,9 +133,9 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
                 "Diff in Height (m)": pd.to_numeric(df_raw.iloc[:, dh_idx], errors="coerce"),
             })
             if dist_idx is not None:
-                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce").fillna(1.0)
+                clean_df["Distance (m)"] = pd.to_numeric(df_raw.iloc[:, dist_idx], errors="coerce")
             else:
-                clean_df["Distance (m)"] = 1.0
+                clean_df["Distance (m)"] = float("nan")
             df_raw = clean_df
         else:
             # Positional fallback if custom header names were used
@@ -141,9 +143,12 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
                 df_raw = df_raw.iloc[:, :5].copy()
                 df_raw.columns = ["From", "To", "Backsight (m)", "Foresight (m)", "Distance (m)"]
             elif n_cols == 4:
-                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"]
+                df_raw.columns = ["From", "To", "Diff in Height (m)", "Distance (m)"] if four_col_format == "dH + Distance" else ["From", "To", "Backsight (m)", "Foresight (m)"]
             else:
                 df_raw.columns = ["From", "To", "Diff in Height (m)"]
+
+        for k, values in extras.items():
+            df_raw[k] = values
 
     # Final standardization & numeric cleanup
     df_raw["From"] = df_raw["From"].astype(str).str.strip()
@@ -157,12 +162,26 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool) -> pd.DataFrame:
         df_raw["Diff in Height (m)"] = pd.to_numeric(df_raw["Diff in Height (m)"], errors="coerce")
 
     if "Distance (m)" not in df_raw.columns:
-        df_raw["Distance (m)"] = 1.0
+        df_raw["Distance (m)"] = float("nan")
     else:
-        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce").fillna(1.0)
+        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce")
 
-    df_raw = df_raw.dropna(subset=["From", "To", "Diff in Height (m)"]).reset_index(drop=True)
+    invalid = df_raw["From"].str.lower().isin(["", "nan", "none"]) | df_raw["To"].str.lower().isin(["", "nan", "none"]) | ~df_raw["Diff in Height (m)"].map(math.isfinite)
+    if invalid.any():
+        raise ValueError(f"Invalid station or observation at data row(s): {list(df_raw.index[invalid] + 1)}")
+    df_raw = df_raw.reset_index(drop=True)
     return df_raw
+
+def lev_weight_settings(key):
+    mode = st.selectbox("Weighting Method", ["auto", "equal", "distance", "setup"], format_func=lambda x: {"auto": "Auto (SD, then distance if complete, otherwise equal)", "equal": "Equal Weighting (Without Distance)", "distance": "Distance-Based Weighting", "setup": "Number of Setups-Based Weighting"}[x], key=key+"_mode")
+    test = st.checkbox("Enable Chi-Square Test (5%)", value=False, key=key+"_test")
+    specify = st.checkbox("Specify a priori precision for equal/setup weighting", value=False, key=key+"_spec") if mode in ("auto", "equal", "setup") else False
+    sd = st.number_input("A priori SD per observation/setup (mm)", min_value=0.0001, value=2.0, key=key+"_sd") if specify else None
+    st.caption("Without a priori precision, equal/setup weighting estimates precision from redundant observations; Chi-Square is not evaluated.")
+    return dict(weight_mode=mode, setup_std_mm=sd, enable_chi2=test)
+
+def lev_fmt(value, digits=3):
+    return f"{float(value):.{digits}f}" if value is not None and pd.notna(value) and math.isfinite(float(value)) else "N/A"
 
 
 # --- 1. Page Configuration ---
@@ -800,7 +819,7 @@ with tab1:
     if input_method == "📁 Upload CSV / Excel File":
         # --- Example Data Input Guide & Sample Downloads ---
         with st.expander("📖 Example Data Input Formats & Sample Templates (.csv / .xlsx)", expanded=False):
-            st.markdown("Your `.csv` or `.xlsx` file can follow either of the two formats below (`Distance (m)` is optional; if omitted, `1.0 m` is used):")
+            st.markdown("Your `.csv` or `.xlsx` file can follow either of the two formats below (`Distance (m)` is optional; blank distances remain missing; equal weighting is available):")
             ex_col1, ex_col2 = st.columns(2)
 
             sample_dh_df = pd.DataFrame([
@@ -843,6 +862,8 @@ with tab1:
             with ex_col2:
                 st.markdown("**Format 2: Backsight & Foresight (`From, To, Backsight / BS (m), Foresight / FS (m), Distance (m) [Optional]`)**")
                 st.dataframe(sample_bsfs_df, use_container_width=True, hide_index=True)
+                st.download_button("Sample BS/FS without distance (.csv)", sample_bsfs_df.drop(columns=["Distance (m)"]).to_csv(index=False), "Sample_1D_NoDistance.csv", "text/csv", key="dl_no_dist")
+                st.download_button("Sample setup weighting (.csv)", sample_bsfs_df.drop(columns=["Distance (m)"]).assign(Setups=1).to_csv(index=False), "Sample_1D_Setups.csv", "text/csv", key="dl_setups")
                 b_bs1, b_bs2 = st.columns(2)
                 with b_bs1:
                     st.download_button(
@@ -885,15 +906,17 @@ with tab1:
             has_header = st.checkbox("File contains a header row", value=True, key="1d_header")
         with col_cfg2:
             bm_height = st.number_input("Benchmark Known RL (m)", value=float(meta.get("bm_height", 100.0000)), step=0.0001, format="%.4f", key="1d_bm_height_upl")
-            instrument_std_1d = st.number_input("Instrument Std Error (m/km)", value=0.003, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/km. Used to compute observation weights: StdErr = C × √(D_km)")
+            instrument_std_1d = st.number_input("Instrument Std Error (m/√km)", value=0.003, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/√km. Used to compute observation weights: StdErr = C × √(D_km)")
         with col_cfg3:
             custom_filename = st.text_input("Output Filename Base", value=f"1D_Report_{upl_proj_name.replace(' ', '_')}", key="1d_out_name_upl")
 
+        upl_weights = lev_weight_settings("upl_weights")
+        four_col_format = st.radio("Four-column layout (headerless or unrecognized headers)", ["BS/FS", "dH + Distance"], horizontal=True, key="lev_four_cols")
         uploaded_file = st.file_uploader("Upload Leveling File (.csv or .xlsx)", type=["csv", "xlsx"], key="1d_file_uploader")
 
         if uploaded_file is not None:
             try:
-                df_input = parse_1d_uploaded_file(uploaded_file, has_header=has_header)
+                df_input = parse_1d_uploaded_file(uploaded_file, has_header=has_header, four_col_format=four_col_format)
 
                 st.subheader(f"📋 Input Data Preview ({len(df_input)} Observations)")
                 preview_cfg = {
@@ -932,8 +955,9 @@ with tab1:
             p_date = st.date_input("Date", value=meta["date"], key="w_pdate")
             p_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="w_pinst")
             p_obs = st.text_input("Observer", value=meta["observer"], key="w_pobs")
-            p_inst_std = st.number_input("Instrument Std Error (m/km)", value=meta.get("instrument_std", 0.003), step=0.001, format="%.4f", key="w_inst_std", help="StarNet default: 0.003 m/km")
+            p_inst_std = st.number_input("Instrument Std Error (m/√km)", value=meta.get("instrument_std", 0.003), step=0.001, format="%.4f", key="w_inst_std", help="StarNet default: 0.003 m/√km")
             
+            manual_weights = lev_weight_settings("manual_weights")
             col_b1, col_b2 = st.columns(2)
             with col_b1:
                 p_bm_name = st.text_input("Fixed Benchmark Station Name", value=meta["bm_name"], key="w_bm_name")
@@ -944,7 +968,7 @@ with tab1:
                 st.session_state["proj_meta"] = {
                     "name": p_name, "date": p_date, "instrument": p_inst,
                     "observer": p_obs, "bm_name": p_bm_name, "bm_height": p_bm_height,
-                    "instrument_std": p_inst_std
+                    "instrument_std": p_inst_std, "weight_settings": manual_weights
                 }
                 st.session_state["wizard_step"] = 2
                 st.rerun()
@@ -971,6 +995,7 @@ with tab1:
                 st.session_state["lev_draft_fs"] = ""
                 st.session_state["lev_draft_dh"] = ""
                 st.session_state["lev_draft_dist"] = ""
+                st.session_state["lev_draft_setups"] = ""
                 st.session_state.pop("lev_records_editor", None)
 
             if "lev_draft_from" not in st.session_state:
@@ -996,6 +1021,7 @@ with tab1:
                     if use_bs_fs:
                         fs_text = st.text_input("Foresight (FS) value (m)", key="lev_draft_fs", placeholder="e.g. 0.6120")
                 dist_text = st.text_input("Distance (m) [Optional]", key="lev_draft_dist", placeholder="e.g. 120.50")
+                setup_text = st.text_input("Number of setups (optional; required for setup weighting)", placeholder="1", key="lev_draft_setups")
                 submitted = st.form_submit_button("➕ Add Observation Record", use_container_width=True)
 
             if submitted:
@@ -1006,8 +1032,11 @@ with tab1:
                     if origin.casefold() == target.casefold():
                         raise ValueError("From Station and To Station must be different.")
 
-                    distance = float(dist_text) if dist_text.strip() else 1.0
-                    if not math.isfinite(distance) or distance <= 0:
+                    distance = float(dist_text) if dist_text.strip() else None
+                    setups = int(setup_text) if setup_text.strip() else None
+                    if setups is not None and setups <= 0:
+                        raise ValueError("Setups must be positive.")
+                    if distance is not None and (not math.isfinite(distance) or distance <= 0):
                         raise ValueError("Distance must be a finite number greater than zero.")
 
                     if use_bs_fs:
@@ -1032,6 +1061,7 @@ with tab1:
                             "Distance (m)": distance,
                         }
 
+                    record["Setups"] = setups
                     st.session_state["manual_records"].append(record)
                     st.session_state["lev_pending_next_from"] = target
                     st.success(f"Added {origin} → {target}. Next From Station: {target}.")
@@ -1043,13 +1073,18 @@ with tab1:
                 st.markdown("#### 📑 Collected Observations:")
                 st.caption("Double-click a cell to edit. Tick Delete to remove a row, then click Save Changes.")
                 current = pd.DataFrame(st.session_state["manual_records"])
+                if "Setups" not in current:
+                    current["Setups"] = None
+                for numeric_col in ("Distance (m)", "Setups", "Backsight (m)", "Foresight (m)", "Diff in Height (m)"):
+                    current[numeric_col] = pd.to_numeric(current[numeric_col], errors="coerce")
                 current.insert(0, "Delete", False)
 
                 column_config = {
+                    "Setups": st.column_config.NumberColumn("Setups", min_value=1, step=1, required=False),
                     "Delete": st.column_config.CheckboxColumn("Delete", default=False),
                     "From": st.column_config.TextColumn("From Station", required=True),
                     "To": st.column_config.TextColumn("To Station", required=True),
-                    "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f", min_value=0.000001, required=True),
+                    "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f", min_value=0.000001, required=False),
                 }
                 if use_bs_fs:
                     column_config["Backsight (m)"] = st.column_config.NumberColumn("BS (m)", format="%.4f", required=True)
@@ -1076,8 +1111,8 @@ with tab1:
                                 origin, target = str(row["From"]).strip(), str(row["To"]).strip()
                                 if not origin or not target or origin.casefold() == target.casefold():
                                     raise ValueError("Every retained row needs two different station names.")
-                                distance = float(row["Distance (m)"])
-                                if not math.isfinite(distance) or distance <= 0:
+                                distance = float(row["Distance (m)"]) if pd.notna(row["Distance (m)"]) else None
+                                if distance is not None and (not math.isfinite(distance) or distance <= 0):
                                     raise ValueError("Every retained row needs a positive distance.")
 
                                 if use_bs_fs:
@@ -1102,6 +1137,7 @@ with tab1:
                                         "Distance (m)": distance,
                                     })
 
+                                revised[-1]["Setups"] = row["Setups"] if pd.notna(row["Setups"]) else None
                             st.session_state["manual_records"] = revised
                             st.session_state["lev_pending_next_from"] = (
                                 revised[-1]["To"] if revised else meta["bm_name"]
@@ -1148,7 +1184,7 @@ with tab1:
             with col_w_comp:
                 if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True):
                     try:
-                        res = adjust_1d_network(df_input, meta["bm_name"], meta["bm_height"], instrument_std=meta.get("instrument_std", 0.003))
+                        res = adjust_1d_network(df_input, meta["bm_name"], meta["bm_height"], instrument_std=meta.get("instrument_std", 0.003), **meta.get("weight_settings", {}))
                         st.session_state["results_1d"] = res
                         st.session_state["custom_filename_1d"] = f"1D_Report_{meta['name'].replace(' ', '_')}"
                         APP_REGISTRY[auth["room_id"]]["data_store"]["results_1d"] = res
@@ -1175,7 +1211,7 @@ with tab1:
                         "bm_height": bm_height,
                         "instrument_std": instrument_std_1d,
                     }
-                    res = adjust_1d_network(df_input, bm_name, bm_height, instrument_std=instrument_std_1d)
+                    res = adjust_1d_network(df_input, bm_name, bm_height, instrument_std=instrument_std_1d, **upl_weights)
                     st.session_state["results_1d"] = res
                     st.session_state["custom_filename_1d"] = custom_filename
                     APP_REGISTRY[auth["room_id"]]["data_store"]["results_1d"] = res
@@ -1203,16 +1239,17 @@ with tab1:
 
         st.markdown("---")
         st.subheader("📊 Adjustment Statistical Summary (StarNet Format)")
+        st.caption(f"Weighting: {res.get('weight_mode', 'legacy')} | Precision: {res.get('precision_label', 'legacy result')} | Chi-Square: {res.get('chi2_reason', '')}")
         m1, m2, m3, m4, m5, m6 = st.columns(6)
-        m1.metric("Ref Variance (σ₀²)", f"{res['sigma0_sq']:.6f}")
-        m2.metric("Error Factor (σ₀)", f"{res['sigma0']:.3f}")
+        m1.metric("Ref Variance (σ₀²)" if res.get("absolute_weights", True) else "Estimated Variance (m²)", lev_fmt(res["sigma0_sq"], 9 if not res.get("absolute_weights", True) else 6))
+        m2.metric("Error Factor (σ₀)" if res.get("absolute_weights", True) else "Estimated SD (m)", lev_fmt(res["sigma0"], 6 if not res.get("absolute_weights", True) else 3))
         m3.metric("Unknowns", res.get("num_unknowns", "-"))
         m4.metric("Redundant Obs (DOF)", dof_val)
         m5.metric("Chi-Square Test (5%)", res["chi2_status"])
-        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res['vTpv']:.3f}")
+        m6.metric("Sum Sq of StdRes (vᵀPv)" if res.get("absolute_weights", True) else "Weighted RSS (m²)", lev_fmt(res["vTpv"], 9 if not res.get("absolute_weights", True) else 3))
 
         if chi2_lo > 0:
-            st.info(f"Lower/Upper Bounds (Error Factor): {chi2_lo:.3f} / {chi2_hi:.3f}  |  Instrument Std Error: {res.get('instrument_std', 0.003)} m/km")
+            st.info(f"Lower/Upper Bounds (Error Factor): {chi2_lo:.3f} / {chi2_hi:.3f}")
 
         col_tbl1, col_tbl2 = st.columns(2)
         with col_tbl1:
@@ -1311,16 +1348,20 @@ with tab1:
                 c_hi = math.sqrt(c_hi / d_dof)
 
             chi2_bounds_str = f"{c_lo:.3f} / {c_hi:.3f}" if c_lo > 0 else "N/A"
+            absolute = res_data.get("absolute_weights", True)
+            status = str(res_data["chi2_status"])
+            status_color = "#008000" if status.startswith("Passed") else "#CC0000" if status.startswith("Failed") else "#555555"
+            story.append(Paragraph("Weighting: " + html_escape(str(res_data.get("weight_mode", "legacy"))) + " | Chi-Square: " + html_escape(res_data.get("chi2_reason", "")), stat_label_style))
             stat_data = [
                 [Paragraph("Number of Stations:", stat_label_style), str(res_data.get('num_stations', '-')),
-                 Paragraph("Instrument Std Error:", stat_label_style), f"{res_data.get('instrument_std', 0.003)} m/km"],
+                 Paragraph("Instrument Std Error:", stat_label_style), Paragraph(html_escape(res_data.get("precision_label", "Legacy result" )).replace("√", "sqrt(" ).replace("sqrt(km", "sqrt(km)"), stat_label_style)],
                 [Paragraph("Number of Observations:", stat_label_style), str(res_data.get('num_obs', '-')),
                  Paragraph("Number of Unknowns:", stat_label_style), str(res_data.get('num_unknowns', '-'))],
                 [Paragraph("Redundant Observations (DOF):", stat_label_style), str(d_dof),
-                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style), f"{res_data['vTpv']:.3f}"],
-                [Paragraph("Error Factor (σ<sub>0</sub>):", stat_label_style), f"{res_data['sigma0']:.3f}",
-                 Paragraph("A Posteriori Variance (σ<sub>0</sub><super>2</super>):", stat_label_style), f"{res_data['sigma0_sq']:.6f}"],
-                [Paragraph("Chi-Square Test (5%):", stat_label_style), str(res_data['chi2_status']),
+                 Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):" if absolute else "Weighted RSS (m<super>2</super>):", stat_label_style), lev_fmt(res_data["vTpv"], 9 if not absolute else 3)],
+                [Paragraph("Error Factor (sigma<sub>0</sub>):" if absolute else "Estimated SD (m):", stat_label_style), lev_fmt(res_data["sigma0"], 6 if not absolute else 3),
+                 Paragraph("A Posteriori Variance (sigma<sub>0</sub><super>2</super>):" if absolute else "Estimated Variance (m<super>2</super>):", stat_label_style), lev_fmt(res_data["sigma0_sq"], 9 if not absolute else 6)],
+                [Paragraph("Chi-Square Test (5%):", stat_label_style), Paragraph(f'<font color="{status_color}"><b>{html_escape(status)}</b></font>', stat_label_style),
                  Paragraph("Lower/Upper Bounds:", stat_label_style), chi2_bounds_str],
             ]
             t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
@@ -1332,6 +1373,7 @@ with tab1:
                 ('FONTSIZE', (0, 0), (-1, -1), 9),
             ]))
             story.append(t_stat)
+            story.append(Paragraph("Station uncertainty: " + ("a priori covariance; normal 95% interval half-width." if absolute else "residual-estimated covariance; Student-t 95% interval half-width when redundancy exists."), stat_label_style))
             story.append(Spacer(1, 12))
 
             # --- Table 2: Adjusted Elevations and Error Propagation ---
@@ -1343,8 +1385,8 @@ with tab1:
                 stn_rows.append([
                     Paragraph(str(row["Station"]), tbl_cell_style),
                     Paragraph(f"{float(row['Adjusted RL (m)']):.4f}", tbl_cell_style),
-                    Paragraph(f"{float(row['Std Dev (m)']):.6f}", tbl_cell_style),
-                    Paragraph(f"{float(row['95% CI (m)']):.6f}", tbl_cell_style),
+                    Paragraph(lev_fmt(row["Std Dev (m)"], 6), tbl_cell_style),
+                    Paragraph(lev_fmt(row["95% CI (m)"], 6), tbl_cell_style),
                     Paragraph(str(row["Status"]), tbl_cell_style),
                 ])
             stn_table_data = [stn_headers] + stn_rows
@@ -1377,6 +1419,10 @@ with tab1:
                 display_cols = ["From", "To", "Diff in Height (m)", "Distance (m)", "StdErr (m)", "Residual (m)"]
                 res_col_widths = [70, 70, 105, 100, 95, 100]
 
+            if "Setups" in res_df.columns:
+                display_cols.append("Setups")
+                res_col_widths.append(50)
+                res_col_widths = [w * 540 / sum(res_col_widths) for w in res_col_widths]
             res_headers = [Paragraph(col, tbl_header_style) for col in display_cols]
             res_rows = []
             for _, row in res_df.iterrows():
@@ -1385,6 +1431,9 @@ with tab1:
                     if col in ("From", "To"):
                         formatted_row.append(Paragraph(str(row[col]), tbl_cell_style))
                     else:
+                        if pd.isna(row[col]):
+                            formatted_row.append(Paragraph("N/A", tbl_cell_style))
+                            continue
                         num_val = float(row[col])
                         if abs(num_val) < 0.00005:
                             num_val = 0.0
