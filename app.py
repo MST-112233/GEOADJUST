@@ -16,6 +16,7 @@ from streamlit_js_eval import get_geolocation, streamlit_js_eval
 
 from network_1d import adjust_1d_network
 from network_3d import adjust_3d_network
+from traverse_ui import render_traverse
 
 # --- Import GDTS Datum Transformation Engine ---
 import datum_transform as dt
@@ -783,8 +784,9 @@ def render_single_point_downloads(df_res, filename_prefix="Single_Point_Result")
 
 
 # --- 2. Main Navigation Tabs ---
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab_traverse, tab2, tab3, tab4 = st.tabs([
     "📏 1D Levelling",
+    "📐 2D Traverse",
     "🛰️ 3D GNSS",
     "📍 Real-Time Tracking",
     "🧭 Datum Transformation",
@@ -1479,8 +1481,11 @@ with tab1:
             use_container_width=True,
         )
 
+with tab_traverse:
+    render_traverse()
+
 # =========================================================
-# TAB 2: 3D GNSS NETWORK ADJUSTMENT
+# TAB 3: 3D GNSS NETWORK ADJUSTMENT
 # =========================================================
 with tab2:
     st.header("🛰️ 3D GNSS Vector Network Adjustment")
