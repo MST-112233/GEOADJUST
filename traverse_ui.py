@@ -54,7 +54,7 @@ def diagram(series, control=None, width=540, height=280):
     es = [p[1] for p in allpts]
     ns = [p[2] for p in allpts]
     span = max(max(es) - min(es), max(ns) - min(ns), 1)
-    scale = min(width - 110, height - 85) / span
+    scale = min(width - 110, height - 95) / span
     ce = (min(es) + max(es)) / 2
     cn = (min(ns) + max(ns)) / 2
 
@@ -62,40 +62,72 @@ def diagram(series, control=None, width=540, height=280):
         return (width / 2 + (p[1] - ce) * scale, height / 2 + (p[2] - cn) * scale)
 
     d.add(Rect(1, 1, width - 2, height - 2, strokeColor=colors.HexColor('#DCDCDC'), fillColor=colors.white))
-    d.add(String(18, height - 20, 'N', fontSize=10))
-    d.add(Line(22, height - 52, 22, height - 25))
-    d.add(Line(22, height - 25, 18, height - 32))
-    d.add(Line(22, height - 25, 26, height - 32))
 
+    # North Arrow
+    d.add(String(18, height - 20, 'N', fontSize=10, fontName='Helvetica-Bold'))
+    d.add(Line(22, height - 52, 22, height - 25, strokeWidth=1.5))
+    d.add(Line(22, height - 25, 18, height - 32, strokeWidth=1.5))
+    d.add(Line(22, height - 25, 26, height - 32, strokeWidth=1.5))
+
+    # Plot series (Traverse line)
     for j, (label, pts, col) in enumerate(series):
         c = colors.HexColor(col)
         for a, b in zip(pts, pts[1:]):
             x, y = xy(a)
             xx, yy = xy(b)
-            d.add(Line(x, y, xx, yy, strokeColor=c, strokeWidth=2, strokeDashArray=[5, 3] if j == 0 and len(series) > 1 else None))
+            d.add(Line(x, y, xx, yy, strokeColor=c, strokeWidth=2))
         for i, p in enumerate(pts):
             x, y = xy(p)
-            d.add(Circle(x, y, 3, fillColor=c, strokeColor=c))
-            if j == len(series) - 1 and not (i == len(pts) - 1 and p[0] == pts[0][0] and math.hypot(p[1] - pts[0][1], p[2] - pts[0][2]) < 1e-7):
+            d.add(Circle(x, y, 3.2, fillColor=c, strokeColor=c))
+            if j == len(series) - 1 and not (
+                i == len(pts) - 1
+                and p[0] == pts[0][0]
+                and math.hypot(p[1] - pts[0][1], p[2] - pts[0][2]) < 1e-7
+            ):
                 d.add(String(x + 6, y + 6, str(p[0]), fontSize=8.5, fillColor=colors.black))
-        d.add(Line(20 + j * 175, 16, 42 + j * 175, 16, strokeColor=c, strokeWidth=2))
-        d.add(String(47 + j * 175, 13, label, fontSize=8.5))
+        d.add(Line(20 + j * 175, 18, 42 + j * 175, 18, strokeColor=c, strokeWidth=2.5))
+        d.add(String(47 + j * 175, 15, label, fontSize=8.5))
 
     if control:
         x, y = xy(control)
         d.add(Rect(x - 4, y - 4, 8, 8, strokeColor=colors.black, fillColor=None))
         d.add(String(x + 7, y - 12, 'Known end', fontSize=8))
 
-    d.add(String(width - 135, 13, f'Scale bar: {span / 5:.3g} m', fontSize=8))
-    d.add(Line(width - 135, 24, width - 135 + span / 5 * scale, 24, strokeWidth=2))
+    # --- Segmented Alternating Black/White Graphic Scale Bar ---
+    # Choose a clean round ground distance for the scale bar
+    raw_bar_dist = span / 4.0
+    mag = 10 ** math.floor(math.log10(max(raw_bar_dist, 1e-6)))
+    norm = raw_bar_dist / mag
+    nice_mult = 1 if norm < 1.5 else (2 if norm < 3.5 else (5 if norm < 7.5 else 10))
+    bar_dist = nice_mult * mag
+    bar_px = max(bar_dist * scale, 60.0)
+    bar_px = min(bar_px, 160.0)
+    bar_dist = bar_px / scale
+
+    sb_x0 = width - bar_px - 30
+    sb_y0 = 14
+    sb_h = 5
+    num_segs = 4
+    seg_w = bar_px / num_segs
+
+    for s_idx in range(num_segs):
+        fill_c = colors.HexColor('#222222') if s_idx % 2 == 0 else colors.white
+        d.add(Rect(
+            sb_x0 + s_idx * seg_w, sb_y0, seg_w, sb_h,
+            strokeColor=colors.HexColor('#222222'), strokeWidth=0.8, fillColor=fill_c
+        ))
+
+    # Scale bar tick labels (0, mid, full)
+    d.add(String(sb_x0 - 2, sb_y0 + sb_h + 4, "0", fontSize=7.5, fillColor=colors.HexColor('#333333')))
+    d.add(String(sb_x0 + bar_px / 2 - 8, sb_y0 + sb_h + 4, f"{bar_dist / 2:.3g}", fontSize=7.5, fillColor=colors.HexColor('#333333')))
+    d.add(String(sb_x0 + bar_px - 14, sb_y0 + sb_h + 4, f"{bar_dist:.3g} m", fontSize=7.5, fillColor=colors.HexColor('#333333')))
+
     return d
 
 
 def result_series(r):
-    names = r['stations']['Station'].tolist()
     return [
-        ('Before Bowditch', [(name, *xy) for name, xy in zip(names, r['raw'])], '#D97706'),
-        ('Adjusted', list(r['stations'][['Station', 'Easting', 'Northing']].itertuples(index=False, name=None)), '#1E88E5'),
+        ('Traverse line', list(r['stations'][['Station', 'Easting', 'Northing']].itertuples(index=False, name=None)), '#1E88E5'),
     ]
 
 
@@ -111,16 +143,16 @@ def summary(r):
         ('Number of Stations', str(r['num_stations'])),
         ('Number of Traverse Legs', str(r['num_legs'])),
         ('Total Observed Distance (m)', f"{r['total']:.3f}"),
-        ('Easting Misclosure dE (m)', f"{r['fe']:.6f}"),
-        ('Northing Misclosure dN (m)', f"{r['fn']:.6f}"),
-        ('Linear Misclosure (m)', f"{r['misclosure']:.6f}"),
+        ('Diff. Depart (m)', f"{r['fe']:.3f}"),
+        ('Diff. Latitude (m)', f"{r['fn']:.3f}"),
+        ('Linear Misclosure (m)', f"{r['misclosure']:.4f}"),
         ('Relative Precision', f"1 : {r['precision']:,.0f}" if math.isfinite(r['precision']) else 'Zero within tolerance'),
         ('Angular Misclosure (arcsec)', f"{r['angular_error']*3600:.3f}" if r['angular_error'] is not None else 'Not evaluated'),
         ('Angular Correction / Leg (arcsec)', f"{r['angular_correction']*3600:.3f}" if r['angular_error'] is not None else 'Not applied'),
         ('Initial Bearing (DDD.MMSS)', str(r['initial_bearing']) if r['mode'] == 'angle' else 'Not applicable'),
         ('Closing Angle (DDD.MMSS)', str(r['closing_angle']) if r['closing_angle'] is not None else 'Not supplied'),
         ('Known Outgoing Bearing (DDD.MMSS)', str(r['final_bearing']) if r['final_bearing'] is not None else 'Not supplied'),
-        ('Remaining Linear Misclosure (m)', f"{r['remaining']:.9f}"),
+        ('Remaining Linear Misclosure (m)', f"{r['remaining']:.6f}"),
     ]
 
 
@@ -198,10 +230,10 @@ def make_pdf(r, project_meta):
          Paragraph("Number of Traverse Legs:", stat_label_style), str(r['num_legs'])],
         [Paragraph("Total Observed Distance:", stat_label_style), f"{r['total']:.3f} m",
          Paragraph("Relative Precision:", stat_label_style), Paragraph(f"<b>{html_escape(prec_str)}</b>", stat_label_style)],
-        [Paragraph("Easting Misclosure (fE):", stat_label_style), f"{r['fe']:.6f} m",
-         Paragraph("Northing Misclosure (fN):", stat_label_style), f"{r['fn']:.6f} m"],
-        [Paragraph("Linear Misclosure (f):", stat_label_style), Paragraph(f"<b>{r['misclosure']:.6f} m</b>", stat_label_style),
-         Paragraph("Remaining Misclosure:", stat_label_style), f"{r['remaining']:.9f} m"],
+        [Paragraph("Diff. Depart:", stat_label_style), f"{r['fe']:.3f} m",
+         Paragraph("Diff. Latitude:", stat_label_style), f"{r['fn']:.3f} m"],
+        [Paragraph("Linear Misclosure:", stat_label_style), Paragraph(f"<b>{r['misclosure']:.4f} m</b>", stat_label_style),
+         Paragraph("Remaining Misclosure:", stat_label_style), f"{r['remaining']:.6f} m"],
         [Paragraph("Angular Misclosure:", stat_label_style), html_escape(ang_err_str),
          Paragraph("Angular Correction:", stat_label_style), html_escape(ang_cor_str)],
     ]
@@ -248,11 +280,11 @@ def make_pdf(r, project_meta):
     story.append(t_stn)
     story.append(Spacer(1, 10))
 
-    # --- Section 3: Observed Bearings/Angles & Coordinate Increments ---
+    # --- Section 3: Observed Legs & Preliminary Coordinate Increments ---
     legs = r['legs']
     obs_col_name = legs.columns[2]
     story.append(Paragraph("<b>Observed Legs & Preliminary Coordinate Increments</b>", styles['Heading2']))
-    inc_cols = ['From', 'To', obs_col_name, 'Bearing Used (DDD.MMSS)', 'Distance (m)', 'dE (m)', 'dN (m)']
+    inc_cols = ['From', 'To', obs_col_name, 'Distance (m)', 'Depart (m)', 'Latitude (m)']
     inc_headers = [Paragraph(html_escape(c), tbl_header_style) for c in inc_cols]
     inc_rows = []
     for _, row in legs.iterrows():
@@ -260,12 +292,11 @@ def make_pdf(r, project_meta):
             Paragraph(html_escape(str(row['From'])), tbl_cell_style),
             Paragraph(html_escape(str(row['To'])), tbl_cell_style),
             Paragraph(html_escape(str(row[obs_col_name]) or '-'), tbl_cell_style),
-            Paragraph(html_escape(str(row['Bearing Used (DDD.MMSS)'])), tbl_cell_style),
-            Paragraph(f"{float(row['Distance (m)']):.4f}", tbl_cell_style),
-            Paragraph(f"{float(row['dE (m)']):.4f}", tbl_cell_style),
-            Paragraph(f"{float(row['dN (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Distance (m)']):.3f}", tbl_cell_style),
+            Paragraph(f"{float(row['Depart (m)']):.3f}", tbl_cell_style),
+            Paragraph(f"{float(row['Latitude (m)']):.3f}", tbl_cell_style),
         ])
-    t_inc = Table([inc_headers] + inc_rows, colWidths=[50, 50, 95, 100, 80, 82.5, 82.5], repeatRows=1)
+    t_inc = Table([inc_headers] + inc_rows, colWidths=[60, 60, 120, 100, 100, 100], repeatRows=1)
     t_inc.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -281,21 +312,24 @@ def make_pdf(r, project_meta):
 
     # --- Section 4: Bowditch Corrections & Adjusted Observations ---
     story.append(Paragraph("<b>Bowditch Corrections & Adjusted Traverse Legs</b>", styles['Heading2']))
-    adj_cols = ['From', 'To', 'cE (m)', 'cN (m)', 'Adj dE (m)', 'Adj dN (m)', 'Adj Bearing (DDD.MMSS)', 'Adj Distance (m)']
+    adj_cols = [
+        'From', 'To', 'Correction Dep. (m)', 'Correction Lat. (m)',
+        'Adj Depart (m)', 'Adj Latitude (m)', 'Adj Bearing (DDD.MMSS)', 'Adj Distance (m)'
+    ]
     adj_headers = [Paragraph(html_escape(c), tbl_header_style) for c in adj_cols]
     adj_rows = []
     for _, row in legs.iterrows():
         adj_rows.append([
             Paragraph(html_escape(str(row['From'])), tbl_cell_style),
             Paragraph(html_escape(str(row['To'])), tbl_cell_style),
-            Paragraph(f"{float(row['cE (m)']):.5f}", tbl_cell_style),
-            Paragraph(f"{float(row['cN (m)']):.5f}", tbl_cell_style),
-            Paragraph(f"{float(row['Adj dE (m)']):.4f}", tbl_cell_style),
-            Paragraph(f"{float(row['Adj dN (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Correction Dep. (m)']):.5f}", tbl_cell_style),
+            Paragraph(f"{float(row['Correction Lat. (m)']):.5f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj Depart (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj Latitude (m)']):.4f}", tbl_cell_style),
             Paragraph(html_escape(str(row['Adj Bearing (DDD.MMSS)'])), tbl_cell_style),
-            Paragraph(f"{float(row['Adj Distance (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj Distance (m)']):.3f}", tbl_cell_style),
         ])
-    t_adj = Table([adj_headers] + adj_rows, colWidths=[45, 45, 65, 65, 75, 75, 90, 80], repeatRows=1)
+    t_adj = Table([adj_headers] + adj_rows, colWidths=[42, 42, 72, 72, 72, 72, 88, 80], repeatRows=1)
     t_adj.setStyle(TableStyle([
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -447,8 +481,25 @@ def render_traverse():
         try:
             df = pd.read_csv(f, dtype=str) if f.name.lower().endswith('.csv') else pd.read_excel(f, dtype=str)
             df.columns = df.columns.str.strip()
-            st.subheader(f"📋 Input Data Preview ({len(df)} Legs)")
-            st.dataframe(df, use_container_width=True, hide_index=True)
+            # Normalize Distance column name for preview and processing
+            dist_col_match = next((c for c in df.columns if c.lower().startswith('dist')), None)
+            if dist_col_match and dist_col_match != 'Distance':
+                df = df.rename(columns={dist_col_match: 'Distance'})
+
+            df_preview = df.copy()
+            if 'Distance' in df_preview.columns:
+                df_preview['Distance'] = pd.to_numeric(df_preview['Distance'], errors='coerce')
+                df_preview = df_preview.rename(columns={'Distance': 'Distance (m)'})
+
+            st.subheader(f"📋 Input Data Preview ({len(df_preview)} Legs)")
+            st.dataframe(
+                df_preview,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.3f"),
+                }
+            )
         except Exception as exc:
             st.error(str(exc))
             return
@@ -458,7 +509,7 @@ def render_traverse():
     st.subheader('🗺️ Live Traverse Preview')
     points, issue = preview_rows(df, start, mode, initial)
     if points:
-        show_diagram(st, [('Observed traverse', points, '#1E88E5')], ('End', *(end or start)))
+        show_diagram(st, [('Traverse line', points, '#1E88E5')], ('End', *(end or start)))
         st.caption(f'{len(points)-1} complete connected legs plotted. Commit each cell with Enter or Tab.')
     else:
         st.info('Enter the first complete observation to display the traverse line.')
@@ -498,8 +549,8 @@ def render_traverse():
     m2.metric("Linear Misclosure (m)", f"{r['misclosure']:.4f}")
     m3.metric("Relative Precision", f"1:{r['precision']:,.0f}" if math.isfinite(r['precision']) else "Exact")
     m4.metric("Angular Misclosure", f"{r['angular_error']*3600:.2f}\"" if r['angular_error'] is not None else "N/A")
-    m5.metric("Easting Misclosure (m)", f"{r['fe']:.4f}")
-    m6.metric("Northing Misclosure (m)", f"{r['fn']:.4f}")
+    m5.metric("Diff. Depart (m)", f"{r['fe']:.3f}")
+    m6.metric("Diff. Latitude (m)", f"{r['fn']:.3f}")
 
     with st.expander("📋 Full Closure & Parameter Summary Table", expanded=False):
         st.dataframe(pd.DataFrame(summary(r), columns=['Parameter', 'Result']), use_container_width=True, hide_index=True)
@@ -525,40 +576,29 @@ def render_traverse():
             use_container_width=True,
             hide_index=True,
             column_config={
-                "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
-                "dE (m)": st.column_config.NumberColumn("dE (m)", format="%.4f"),
-                "dN (m)": st.column_config.NumberColumn("dN (m)", format="%.4f"),
-                "cE (m)": st.column_config.NumberColumn("cE (m)", format="%.5f"),
-                "cN (m)": st.column_config.NumberColumn("cN (m)", format="%.5f"),
-                "Adj dE (m)": st.column_config.NumberColumn("Adj dE (m)", format="%.4f"),
-                "Adj dN (m)": st.column_config.NumberColumn("Adj dN (m)", format="%.4f"),
-                "Adj Distance (m)": st.column_config.NumberColumn("Adj Distance (m)", format="%.4f"),
+                "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.3f"),
+                "Depart (m)": st.column_config.NumberColumn("Depart (m)", format="%.3f"),
+                "Latitude (m)": st.column_config.NumberColumn("Latitude (m)", format="%.3f"),
+                "Correction Dep. (m)": st.column_config.NumberColumn("Correction Dep. (m)", format="%.5f"),
+                "Correction Lat. (m)": st.column_config.NumberColumn("Correction Lat. (m)", format="%.5f"),
+                "Adj Depart (m)": st.column_config.NumberColumn("Adj Depart (m)", format="%.4f"),
+                "Adj Latitude (m)": st.column_config.NumberColumn("Adj Latitude (m)", format="%.4f"),
+                "Adj Distance (m)": st.column_config.NumberColumn("Adj Distance (m)", format="%.3f"),
             }
         )
 
-    st.subheader("🗺️ Before & After Traverse Plot")
+    st.subheader("🗺️ Traverse Network Diagram")
     show_diagram(st, result_series(r))
 
     st.markdown("---")
 
-    # --- Download Buttons (Matches 1D Official PDF Report Button) ---
-    dl_col1, dl_col2 = st.columns(2)
-    with dl_col1:
-        pdf_bytes_2d = make_pdf(r, st.session_state["tr2_proj_meta"])
-        st.download_button(
-            label="📄 Download Official PDF Report with Header",
-            data=pdf_bytes_2d,
-            file_name=f"{custom_filename_2d}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-            key="tr2_pdf"
-        )
-    with dl_col2:
-        st.download_button(
-            label="📥 Download Adjusted Coordinates (.csv)",
-            data=r['stations'].to_csv(index=False, float_format='%.4f').encode('utf-8'),
-            file_name=f"{custom_filename_2d}_Coordinates.csv",
-            mime="text/csv",
-            use_container_width=True,
-            key="tr2_csv"
-        )
+    # --- Download Official PDF Report Button ---
+    pdf_bytes_2d = make_pdf(r, st.session_state["tr2_proj_meta"])
+    st.download_button(
+        label="📄 Download Official PDF Report with Header",
+        data=pdf_bytes_2d,
+        file_name=f"{custom_filename_2d}.pdf",
+        mime="application/pdf",
+        use_container_width=True,
+        key="tr2_pdf"
+    )
