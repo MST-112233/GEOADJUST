@@ -48,7 +48,6 @@ def angle(value) -> float:
     if not s:
         raise ValueError("Empty angle/bearing value.")
 
-    # Check explicit DMS delimiters (: ° ' ")
     if re.search(r'[:°º\'"′″]', s):
         parts = re.split(r'[\s:°º\'"′″]+', s.strip(' \t°º\'"′″'))
         if len(parts) != 3:
@@ -58,13 +57,11 @@ def angle(value) -> float:
             raise ValueError(f"Invalid DMS values in: {s}")
         a = d + m / 60.0 + sec / 3600.0
     else:
-        # Parse packed DDD.MMSS format
         if not re.match(r'^\d+(\.\d+)?$', s):
             raise ValueError(f"Invalid angle '{s}'; use DDD.MMSS format (e.g. 90.1530).")
         if "." in s:
             deg_str, frac_str = s.split(".", 1)
             d = int(deg_str)
-            # Pad fractional part to at least 4 digits (MMSS)
             frac_padded = frac_str.ljust(4, "0")
             m = int(frac_padded[0:2])
             sec_str = frac_padded[2:4] + ("." + frac_padded[4:] if len(frac_padded) > 4 else "")
@@ -182,16 +179,15 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, c
             'From': names[i],
             'To': names[i + 1],
             f'{field} Obs (DDD.MMSS)': obs_strs[i],
-            'Bearing Used (DDD.MMSS)': format_ddd_mmss(bearings[i]),
-            'Distance (m)': d,
-            'dE (m)': de[i],
-            'dN (m)': dn[i],
-            'cE (m)': ce,
-            'cN (m)': cn,
-            'Adj dE (m)': ae,
-            'Adj dN (m)': an,
+            'Distance (m)': round(d, 3),
+            'Depart (m)': round(de[i], 3),
+            'Latitude (m)': round(dn[i], 3),
+            'Correction Dep. (m)': ce,
+            'Correction Lat. (m)': cn,
+            'Adj Depart (m)': ae,
+            'Adj Latitude (m)': an,
             'Adj Bearing (DDD.MMSS)': format_ddd_mmss(adj_brg_deg),
-            'Adj Distance (m)': math.hypot(ae, an),
+            'Adj Distance (m)': round(math.hypot(ae, an), 3),
         })
         stations.append(dict(
             Station=names[i + 1],
