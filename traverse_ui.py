@@ -1,8 +1,9 @@
 import io
 import math
-from xml.sax.saxutils import escape
+from datetime import datetime
+from html import escape as html_escape
 import pandas as pd
-from network_2d import adjust_traverse, angle
+from network_2d import adjust_traverse, angle, format_ddd_mmss
 
 
 def clean_rows(df):
@@ -11,143 +12,553 @@ def clean_rows(df):
 
 def preview_rows(df, start, mode, initial):
     """Plot complete, connected legs up to the first unfinished/invalid row."""
-    points=[]; issue=None; bearing=None; e,n=start
-    for i,row in clean_rows(df).iterrows():
+    points = []
+    issue = None
+    bearing = None
+    e, n = start
+    for i, row in clean_rows(df).iterrows():
         try:
-            a,b=[str(row[k]).strip() if pd.notna(row[k]) else '' for k in ('From','To')]
-            if not a or not b or a==b: raise ValueError('Complete both station names.')
-            if points and a!=points[-1][0]: raise ValueError('From must match the previous To station.')
-            d=float(row['Distance'])
-            if not math.isfinite(d) or d<=0: raise ValueError('Enter a positive distance.')
-            if mode=='bearing': bearing=angle(row['Bearing'])
-            elif i==0: bearing=angle(initial)
-            else: bearing=(bearing+180+angle(row['Angle']))%360
-            if not points: points.append((a,e,n))
-            e+=d*math.sin(math.radians(bearing)); n+=d*math.cos(math.radians(bearing)); points.append((b,e,n))
-        except (ValueError,TypeError,KeyError,OverflowError) as exc:
-            issue=f'Row {i+1}: {exc}'; break
-    return points,issue
+            a, b = [str(row[k]).strip() if pd.notna(row[k]) else '' for k in ('From', 'To')]
+            if not a or not b or a == b:
+                raise ValueError('Complete both station names.')
+            if points and a != points[-1][0]:
+                raise ValueError('From must match the previous To station.')
+            d = float(row['Distance'])
+            if not math.isfinite(d) or d <= 0:
+                raise ValueError('Enter a positive distance.')
+            if mode == 'bearing':
+                bearing = angle(row['Bearing'])
+            elif i == 0:
+                bearing = angle(initial)
+            else:
+                bearing = (bearing + 180 + angle(row['Angle'])) % 360
+            if not points:
+                points.append((a, e, n))
+            e += d * math.sin(math.radians(bearing))
+            n += d * math.cos(math.radians(bearing))
+            points.append((b, e, n))
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            issue = f'Row {i+1}: {exc}'
+            break
+    return points, issue
 
 
-def diagram(series, control=None, width=690, height=340):
+def diagram(series, control=None, width=540, height=280):
     from reportlab.graphics.shapes import Drawing, Line, Circle, String, Rect
     from reportlab.lib import colors
-    d=Drawing(width,height)
-    allpts=[p for _,pts,_ in series for p in pts]+([control] if control else [])
-    if not allpts: return d
-    es=[p[1] for p in allpts]; ns=[p[2] for p in allpts]
-    span=max(max(es)-min(es),max(ns)-min(ns),1); scale=min(width-120,height-95)/span
-    ce=(min(es)+max(es))/2; cn=(min(ns)+max(ns))/2
-    def xy(p): return (width/2+(p[1]-ce)*scale,height/2+(p[2]-cn)*scale)
-    d.add(Rect(1,1,width-2,height-2,strokeColor=colors.lightgrey,fillColor=colors.white))
-    d.add(String(18,height-20,'N',fontSize=10)); d.add(Line(22,height-55,22,height-26)); d.add(Line(22,height-26,18,height-33)); d.add(Line(22,height-26,26,height-33))
-    for j,(label,pts,col) in enumerate(series):
-        c=colors.HexColor(col)
-        for a,b in zip(pts,pts[1:]):
-            x,y=xy(a); xx,yy=xy(b); d.add(Line(x,y,xx,yy,strokeColor=c,strokeWidth=2,strokeDashArray=[5,3] if j==0 and len(series)>1 else None))
-        for i,p in enumerate(pts):
-            x,y=xy(p); d.add(Circle(x,y,3,fillColor=c,strokeColor=c))
-            if j==len(series)-1 and not (i==len(pts)-1 and p[0]==pts[0][0] and math.hypot(p[1]-pts[0][1],p[2]-pts[0][2])<1e-7): d.add(String(x+6,y+6,str(p[0]),fontSize=9,fillColor=colors.black))
-        d.add(Line(20+j*190,18,45+j*190,18,strokeColor=c,strokeWidth=2)); d.add(String(50+j*190,15,label,fontSize=9))
+
+    d = Drawing(width, height)
+    allpts = [p for _, pts, _ in series for p in pts] + ([control] if control else [])
+    if not allpts:
+        return d
+    es = [p[1] for p in allpts]
+    ns = [p[2] for p in allpts]
+    span = max(max(es) - min(es), max(ns) - min(ns), 1)
+    scale = min(width - 110, height - 85) / span
+    ce = (min(es) + max(es)) / 2
+    cn = (min(ns) + max(ns)) / 2
+
+    def xy(p):
+        return (width / 2 + (p[1] - ce) * scale, height / 2 + (p[2] - cn) * scale)
+
+    d.add(Rect(1, 1, width - 2, height - 2, strokeColor=colors.HexColor('#DCDCDC'), fillColor=colors.white))
+    d.add(String(18, height - 20, 'N', fontSize=10))
+    d.add(Line(22, height - 52, 22, height - 25))
+    d.add(Line(22, height - 25, 18, height - 32))
+    d.add(Line(22, height - 25, 26, height - 32))
+
+    for j, (label, pts, col) in enumerate(series):
+        c = colors.HexColor(col)
+        for a, b in zip(pts, pts[1:]):
+            x, y = xy(a)
+            xx, yy = xy(b)
+            d.add(Line(x, y, xx, yy, strokeColor=c, strokeWidth=2, strokeDashArray=[5, 3] if j == 0 and len(series) > 1 else None))
+        for i, p in enumerate(pts):
+            x, y = xy(p)
+            d.add(Circle(x, y, 3, fillColor=c, strokeColor=c))
+            if j == len(series) - 1 and not (i == len(pts) - 1 and p[0] == pts[0][0] and math.hypot(p[1] - pts[0][1], p[2] - pts[0][2]) < 1e-7):
+                d.add(String(x + 6, y + 6, str(p[0]), fontSize=8.5, fillColor=colors.black))
+        d.add(Line(20 + j * 175, 16, 42 + j * 175, 16, strokeColor=c, strokeWidth=2))
+        d.add(String(47 + j * 175, 13, label, fontSize=8.5))
+
     if control:
-        x,y=xy(control); d.add(Rect(x-4,y-4,8,8,strokeColor=colors.black,fillColor=None)); d.add(String(x+7,y-12,'Known end',fontSize=8))
-    d.add(String(width-145,15,f'Scale bar: {span/5:.3g} m',fontSize=8)); d.add(Line(width-145,27,width-145+span/5*scale,27,strokeWidth=2))
+        x, y = xy(control)
+        d.add(Rect(x - 4, y - 4, 8, 8, strokeColor=colors.black, fillColor=None))
+        d.add(String(x + 7, y - 12, 'Known end', fontSize=8))
+
+    d.add(String(width - 135, 13, f'Scale bar: {span / 5:.3g} m', fontSize=8))
+    d.add(Line(width - 135, 24, width - 135 + span / 5 * scale, 24, strokeWidth=2))
     return d
 
 
 def result_series(r):
-    names=r['stations']['Station'].tolist()
-    return [('Before Bowditch',[(name,*xy) for name,xy in zip(names,r['raw'])],'#D97706'),('Adjusted',list(r['stations'][['Station','Easting','Northing']].itertuples(index=False,name=None)),'#0075A8')]
+    names = r['stations']['Station'].tolist()
+    return [
+        ('Before Bowditch', [(name, *xy) for name, xy in zip(names, r['raw'])], '#D97706'),
+        ('Adjusted', list(r['stations'][['Station', 'Easting', 'Northing']].itertuples(index=False, name=None)), '#1E88E5'),
+    ]
 
 
 def show_diagram(st, series, control=None):
     from reportlab.graphics import renderSVG
-    st.image(renderSVG.drawToString(diagram(series,control)),use_container_width=True)
+    st.image(renderSVG.drawToString(diagram(series, control, width=690, height=320)), use_container_width=True)
 
 
 def summary(r):
-    return [('Traverse type','Closed loop' if r['closed'] else 'Link'),('Observation mode',r['mode']),('Total observed distance (m)',f"{r['total']:.3f}"),('Easting misclosure (m)',f"{r['fe']:.6f}"),('Northing misclosure (m)',f"{r['fn']:.6f}"),('Linear misclosure (m)',f"{r['misclosure']:.6f}"),('Relative precision',f"1:{r['precision']:,.0f}" if math.isfinite(r['precision']) else 'Zero within numerical tolerance'),('Angular misclosure (arcsec)',f"{r['angular_error']*3600:.3f}" if r['angular_error'] is not None else 'Not evaluated'),('Angular correction per angle (arcsec)',f"{r['angular_correction']*3600:.3f}" if r['angular_error'] is not None else 'Not applied'),('Initial bearing',str(r['initial_bearing']) if r['mode']=='angle' else 'Not applicable'),('Closing angle',str(r['closing_angle']) if r['closing_angle'] is not None else 'Not supplied'),('Known outgoing bearing',str(r['final_bearing']) if r['final_bearing'] is not None else 'Not supplied'),('Remaining linear misclosure (m)',f"{r['remaining']:.9f}")]
+    return [
+        ('Traverse Type', 'Closed Loop' if r['closed'] else 'Link (Known Start & End)'),
+        ('Observation Mode', f"{r['mode'].title()} (DDD.MMSS)"),
+        ('Number of Stations', str(r['num_stations'])),
+        ('Number of Traverse Legs', str(r['num_legs'])),
+        ('Total Observed Distance (m)', f"{r['total']:.3f}"),
+        ('Easting Misclosure dE (m)', f"{r['fe']:.6f}"),
+        ('Northing Misclosure dN (m)', f"{r['fn']:.6f}"),
+        ('Linear Misclosure (m)', f"{r['misclosure']:.6f}"),
+        ('Relative Precision', f"1 : {r['precision']:,.0f}" if math.isfinite(r['precision']) else 'Zero within tolerance'),
+        ('Angular Misclosure (arcsec)', f"{r['angular_error']*3600:.3f}" if r['angular_error'] is not None else 'Not evaluated'),
+        ('Angular Correction / Leg (arcsec)', f"{r['angular_correction']*3600:.3f}" if r['angular_error'] is not None else 'Not applied'),
+        ('Initial Bearing (DDD.MMSS)', str(r['initial_bearing']) if r['mode'] == 'angle' else 'Not applicable'),
+        ('Closing Angle (DDD.MMSS)', str(r['closing_angle']) if r['closing_angle'] is not None else 'Not supplied'),
+        ('Known Outgoing Bearing (DDD.MMSS)', str(r['final_bearing']) if r['final_bearing'] is not None else 'Not supplied'),
+        ('Remaining Linear Misclosure (m)', f"{r['remaining']:.9f}"),
+    ]
 
 
-def make_pdf(r, project):
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, LongTable, TableStyle, PageBreak
+def make_pdf(r, project_meta):
+    """Generates a 1D-report-styled Portrait Letter PDF report for 2D Traverse Adjustment."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.lib.styles import getSampleStyleSheet
-    buf=io.BytesIO(); styles=getSampleStyleSheet(); story=[]
-    def heading(s): story.append(Paragraph(escape(s),styles['Heading2']))
-    def table(df):
-        data=[[Paragraph(escape(str(c)),styles['Normal']) for c in df.columns]]
-        for row in df.itertuples(index=False,name=None):
-            data.append([Paragraph(escape('' if pd.isna(v) else f'{v:.6f}' if isinstance(v,float) else str(v)),styles['Normal']) for v in row])
-        t=LongTable(data,repeatRows=1,colWidths=[760/len(df.columns)]*len(df.columns)); t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#dce8ef')),('GRID',(0,0),(-1,-1),.3,colors.grey),('VALIGN',(0,0),(-1,-1),'TOP')])); story.append(t)
-    story.append(Paragraph('GEOADJUST | 2D Traverse Adjustment',styles['Title'])); story.append(Paragraph(escape(project),styles['Heading2'])); story.append(Paragraph('Bowditch (Compass Rule). Grid bearings clockwise from north; horizontal grid distances in metres. Relative precision is based on linear misclosure before Bowditch correction, after any angular correction.',styles['Normal']))
-    heading('Adjustment summary'); table(pd.DataFrame(summary(r),columns=['Parameter','Result']))
-    heading('Traverse diagram'); story.append(diagram(result_series(r))); heading('Adjusted station coordinates (m)'); table(r['stations'].round(3))
-    legs=r['legs']; heading('Observations and coordinate increments'); table(legs.iloc[:,:7]); heading('Bowditch corrections and adjusted observations'); table(legs.iloc[:,[0,1,7,8,9,10,11,12]])
-    story.append(Spacer(1,10)); story.append(Paragraph('Bowditch is not least squares; no statistical uncertainty or Chi-square test is inferred. Angular closure is evaluated only when a closing angle is supplied.',styles['Normal']))
-    def footer(c,d): c.setFont('Helvetica',9); c.drawString(36,20,'GEOADJUST | Bowditch traverse'); c.drawRightString(806,20,f'Page {d.page}')
-    SimpleDocTemplate(buf,pagesize=landscape(A4),leftMargin=36,rightMargin=36,topMargin=30,bottomMargin=36).build(story,onFirstPage=footer,onLaterPages=footer)
-    return buf.getvalue()
+
+    pdf_buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        pdf_buffer, pagesize=letter,
+        rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36
+    )
+    story = []
+    styles = getSampleStyleSheet()
+
+    title_style = ParagraphStyle(
+        'ReportTitle2D', parent=styles['Heading1'], fontSize=18,
+        textColor=colors.HexColor('#1E88E5'), alignment=1, spaceAfter=4
+    )
+    subtitle_style = ParagraphStyle(
+        'ReportSubtitle2D', parent=styles['Normal'], fontSize=9,
+        textColor=colors.HexColor('#555555'), alignment=1, spaceAfter=12
+    )
+    stat_label_style = ParagraphStyle(
+        'StatLabel2D', parent=styles['Normal'], fontSize=8.5, leading=11
+    )
+    note_style = ParagraphStyle(
+        'NoteStyle2D', parent=styles['Normal'], fontSize=8, leading=10,
+        textColor=colors.HexColor('#555555')
+    )
+    tbl_header_style = ParagraphStyle(
+        'TblHeader2D', parent=styles['Normal'], fontSize=8, leading=9.5,
+        textColor=colors.whitesmoke, alignment=1, fontName='Helvetica-Bold'
+    )
+    tbl_cell_style = ParagraphStyle(
+        'TblCell2D', parent=styles['Normal'], fontSize=8, leading=9.5,
+        alignment=1
+    )
+
+    # --- Header Banner (Matches 1D Report) ---
+    story.append(Paragraph("GEOADJUST — 2D Traverse Adjustment Report", title_style))
+    story.append(Paragraph("Planar Geodetic Bowditch (Compass Rule) Adjustment System (Angles in DDD.MMSS)", subtitle_style))
+    story.append(Spacer(1, 6))
+
+    # --- Project Metadata Box (Matches 1D Report) ---
+    meta_data = [
+        [Paragraph("<b>Project Name:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('name', '-'))), stat_label_style),
+         Paragraph("<b>Date:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('date', '-'))), stat_label_style)],
+        [Paragraph("<b>Instrument:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('instrument', '-'))), stat_label_style),
+         Paragraph("<b>Observer:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('observer', '-'))), stat_label_style)],
+    ]
+    t_meta = Table(meta_data, colWidths=[85, 185, 70, 200])
+    t_meta.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8F9FA')),
+        ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#DCDCDC')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('PADDING', (0, 0), (-1, -1), 5),
+    ]))
+    story.append(t_meta)
+    story.append(Spacer(1, 10))
+
+    # --- Section 1: Adjustment Statistical & Closure Summary ---
+    story.append(Paragraph("<b>Adjustment Closure & Statistical Summary</b>", styles['Heading2']))
+    prec_str = f"1 : {r['precision']:,.0f}" if math.isfinite(r['precision']) else "Zero within tolerance"
+    ang_err_str = f"{r['angular_error']*3600:.3f} arcsec" if r['angular_error'] is not None else "Not evaluated"
+    ang_cor_str = f"{r['angular_correction']*3600:.3f} arcsec/leg" if r['angular_error'] is not None else "Not applied"
+
+    stat_data = [
+        [Paragraph("Traverse Type:", stat_label_style), Paragraph(html_escape('Closed Loop' if r['closed'] else 'Link Traverse'), stat_label_style),
+         Paragraph("Observation Mode:", stat_label_style), Paragraph(html_escape(f"{r['mode'].title()} (DDD.MMSS)"), stat_label_style)],
+        [Paragraph("Number of Stations:", stat_label_style), str(r['num_stations']),
+         Paragraph("Number of Traverse Legs:", stat_label_style), str(r['num_legs'])],
+        [Paragraph("Total Observed Distance:", stat_label_style), f"{r['total']:.3f} m",
+         Paragraph("Relative Precision:", stat_label_style), Paragraph(f"<b>{html_escape(prec_str)}</b>", stat_label_style)],
+        [Paragraph("Easting Misclosure (fE):", stat_label_style), f"{r['fe']:.6f} m",
+         Paragraph("Northing Misclosure (fN):", stat_label_style), f"{r['fn']:.6f} m"],
+        [Paragraph("Linear Misclosure (f):", stat_label_style), Paragraph(f"<b>{r['misclosure']:.6f} m</b>", stat_label_style),
+         Paragraph("Remaining Misclosure:", stat_label_style), f"{r['remaining']:.9f} m"],
+        [Paragraph("Angular Misclosure:", stat_label_style), html_escape(ang_err_str),
+         Paragraph("Angular Correction:", stat_label_style), html_escape(ang_cor_str)],
+    ]
+    if r['mode'] == 'angle' or r['closing_angle'] is not None:
+        stat_data.append([
+            Paragraph("Initial Bearing (DDD.MMSS):", stat_label_style), html_escape(str(r['initial_bearing'] or 'N/A')),
+            Paragraph("Closing / Outgoing Angle:", stat_label_style), html_escape(f"{r['closing_angle'] or 'N/A'} / {r['final_bearing'] or 'N/A'}")
+        ])
+
+    t_stat = Table(stat_data, colWidths=[140, 130, 140, 130])
+    t_stat.setStyle(TableStyle([
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FAFAFA')),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('PADDING', (0, 0), (-1, -1), 5),
+    ]))
+    story.append(t_stat)
+    story.append(Spacer(1, 10))
+
+    # --- Section 2: Adjusted Station Coordinates ---
+    story.append(Paragraph("<b>Adjusted Station Coordinates (Meters)</b>", styles['Heading2']))
+    stn_df = r['stations']
+    stn_headers = [Paragraph(str(col), tbl_header_style) for col in ["Station", "Adjusted Easting (m)", "Adjusted Northing (m)", "Status"]]
+    stn_rows = []
+    for _, row in stn_df.iterrows():
+        stn_rows.append([
+            Paragraph(html_escape(str(row["Station"])), tbl_cell_style),
+            Paragraph(f"{float(row['Easting']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Northing']):.4f}", tbl_cell_style),
+            Paragraph(html_escape(str(row["Status"])), tbl_cell_style),
+        ])
+    t_stn = Table([stn_headers] + stn_rows, colWidths=[90, 135, 135, 180], repeatRows=1)
+    t_stn.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')]),
+    ]))
+    story.append(t_stn)
+    story.append(Spacer(1, 10))
+
+    # --- Section 3: Observed Bearings/Angles & Coordinate Increments ---
+    legs = r['legs']
+    obs_col_name = legs.columns[2]
+    story.append(Paragraph("<b>Observed Legs & Preliminary Coordinate Increments</b>", styles['Heading2']))
+    inc_cols = ['From', 'To', obs_col_name, 'Bearing Used (DDD.MMSS)', 'Distance (m)', 'dE (m)', 'dN (m)']
+    inc_headers = [Paragraph(html_escape(c), tbl_header_style) for c in inc_cols]
+    inc_rows = []
+    for _, row in legs.iterrows():
+        inc_rows.append([
+            Paragraph(html_escape(str(row['From'])), tbl_cell_style),
+            Paragraph(html_escape(str(row['To'])), tbl_cell_style),
+            Paragraph(html_escape(str(row[obs_col_name]) or '-'), tbl_cell_style),
+            Paragraph(html_escape(str(row['Bearing Used (DDD.MMSS)'])), tbl_cell_style),
+            Paragraph(f"{float(row['Distance (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['dE (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['dN (m)']):.4f}", tbl_cell_style),
+        ])
+    t_inc = Table([inc_headers] + inc_rows, colWidths=[50, 50, 95, 100, 80, 82.5, 82.5], repeatRows=1)
+    t_inc.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')]),
+    ]))
+    story.append(t_inc)
+    story.append(Spacer(1, 10))
+
+    # --- Section 4: Bowditch Corrections & Adjusted Observations ---
+    story.append(Paragraph("<b>Bowditch Corrections & Adjusted Traverse Legs</b>", styles['Heading2']))
+    adj_cols = ['From', 'To', 'cE (m)', 'cN (m)', 'Adj dE (m)', 'Adj dN (m)', 'Adj Bearing (DDD.MMSS)', 'Adj Distance (m)']
+    adj_headers = [Paragraph(html_escape(c), tbl_header_style) for c in adj_cols]
+    adj_rows = []
+    for _, row in legs.iterrows():
+        adj_rows.append([
+            Paragraph(html_escape(str(row['From'])), tbl_cell_style),
+            Paragraph(html_escape(str(row['To'])), tbl_cell_style),
+            Paragraph(f"{float(row['cE (m)']):.5f}", tbl_cell_style),
+            Paragraph(f"{float(row['cN (m)']):.5f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj dE (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj dN (m)']):.4f}", tbl_cell_style),
+            Paragraph(html_escape(str(row['Adj Bearing (DDD.MMSS)'])), tbl_cell_style),
+            Paragraph(f"{float(row['Adj Distance (m)']):.4f}", tbl_cell_style),
+        ])
+    t_adj = Table([adj_headers] + adj_rows, colWidths=[45, 45, 65, 65, 75, 75, 90, 80], repeatRows=1)
+    t_adj.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E88E5')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#DCDCDC')),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9F9F9')]),
+    ]))
+    story.append(t_adj)
+    story.append(Spacer(1, 10))
+
+    # --- Section 5: Network Plot ---
+    story.append(Paragraph("<b>Traverse Network Diagram</b>", styles['Heading2']))
+    story.append(diagram(result_series(r), width=540, height=230))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph(
+        "Note: Grid bearings clockwise from north (DDD.MMSS); horizontal grid distances in metres. "
+        "Bowditch (Compass Rule) distributes linear misclosure proportionally to leg length.",
+        note_style
+    ))
+
+    def add_header_footer(canvas, document):
+        canvas.saveState()
+        canvas.setFont('Helvetica', 8)
+        canvas.setFillColor(colors.HexColor('#777777'))
+        canvas.drawString(36, 20, "GEOADJUST Geodetic Network Adjustment Toolkit")
+        canvas.drawRightString(576, 20, f"Page {document.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=add_header_footer, onLaterPages=add_header_footer)
+    return pdf_buffer.getvalue()
 
 
 def render_traverse():
     import streamlit as st
-    st.header('2D Traverse Adjustment'); st.caption('Bowditch Method (Compass Rule)')
-    project=st.text_input('Project name', 'Traverse Survey',key='tr2_project')
-    kind=st.radio('Traverse type',['Closed loop','Link (known start and end)'],key='tr2_kind')
-    mode=st.radio('Observation type',['Bearing','Angle'],key='tr2_mode').lower()
-    st.info('Use grid bearings clockwise from north and horizontal grid distances in metres. Angles may be decimal degrees or D:M:S (e.g. 90:15:30).')
-    c1,c2=st.columns(2); start=(c1.number_input('Start Easting (m)',value=1000.,format='%.3f',key='tr2_e'),c2.number_input('Start Northing (m)',value=1000.,format='%.3f',key='tr2_n'))
-    end=None
+
+    st.header('📐 2D Traverse Network Adjustment')
+    st.caption('Bowditch Method (Compass Rule) — Bearings & Angles in DDD.MMSS Format')
+
+    default_observer = st.session_state.get("app_auth", {}).get("username", "Surveyor")
+    if "tr2_proj_meta" not in st.session_state:
+        st.session_state["tr2_proj_meta"] = {
+            "name": "Traverse Survey 2025",
+            "date": datetime.now().date(),
+            "instrument": "Topcon GTS-235N",
+            "observer": default_observer,
+        }
+
+    # --- Project Settings (Matches 1D Tab) ---
+    st.subheader("📝 Project & Control Settings")
+    meta = st.session_state["tr2_proj_meta"]
+    col_m1, col_m2, col_m3, col_m4 = st.columns(4)
+    with col_m1:
+        proj_name = st.text_input("Project Name", value=meta["name"], key="tr2_pname")
+    with col_m2:
+        proj_date = st.date_input("Date", value=meta["date"], key="tr2_pdate")
+    with col_m3:
+        proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="tr2_pinst")
+    with col_m4:
+        proj_obs = st.text_input("Observer", value=meta["observer"], key="tr2_pobs")
+
+    st.session_state["tr2_proj_meta"] = {
+        "name": proj_name,
+        "date": proj_date,
+        "instrument": proj_inst,
+        "observer": proj_obs,
+    }
+
+    col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
+    with col_cfg1:
+        kind = st.radio('Traverse Type', ['Closed loop', 'Link (known start and end)'], key='tr2_kind')
+    with col_cfg2:
+        mode = st.radio('Observation Type', ['Bearing', 'Angle'], key='tr2_mode').lower()
+    with col_cfg3:
+        custom_filename_2d = st.text_input(
+            "Output Filename Base",
+            value=f"2D_Report_{proj_name.replace(' ', '_')}",
+            key="tr2_out_name"
+        )
+
+    st.info('Use grid bearings clockwise from north and horizontal grid distances in metres. Enter bearings/angles in **DDD.MMSS** format (e.g., `90.1530` for 90° 15\' 30", `180.0000` for 180° 00\' 00").')
+
+    c1, c2 = st.columns(2)
+    start = (
+        c1.number_input('Start Easting (m)', value=1000.000, format='%.3f', key='tr2_e'),
+        c2.number_input('Start Northing (m)', value=1000.000, format='%.3f', key='tr2_n')
+    )
+    end = None
     if kind.startswith('Link'):
-        end=(c1.number_input('End Easting (m)',value=1100.,format='%.3f',key='tr2_ee'),c2.number_input('End Northing (m)',value=1100.,format='%.3f',key='tr2_nn'))
-    initial=closing=final=None
-    if mode=='angle':
-        st.caption('Angles are clockwise from backsight to foresight at each From station. Leave the first Angle blank; supply the first leg bearing below.')
-        initial=st.text_input('Known first leg bearing','90:00:00',key='tr2_initial')
-        if st.checkbox('Apply angular closure adjustment',key='tr2_angular'):
-            closing=st.text_input('Closing angle at final station','90:00:00',key='tr2_closing')
-            if end is not None: final=st.text_input('Known outgoing bearing at final station','0:00:00',key='tr2_final')
-    field=mode.title(); cols=['From','To',field,'Distance']; sample=pd.DataFrame([['A','B','90:00:00' if mode=='bearing' else '',100],['B','C','0:00:00' if mode=='bearing' else '90:00:00',100],['C','D','270:00:00' if mode=='bearing' else '90:00:00',100],['D','A' if end is None else 'E','180:00:00' if mode=='bearing' else '90:00:00',100.02]],columns=cols)
-    st.download_button('Download CSV example',sample.to_csv(index=False),'traverse_'+mode+'.csv','text/csv',key='tr2_template')
-    method=st.radio('Data input',['Manual key-in','Upload CSV / Excel'],key='tr2_input')
-    if method=='Manual key-in':
-        df=st.data_editor(pd.DataFrame({c:pd.Series(dtype='float64' if c=='Distance' else 'str') for c in cols}),num_rows='dynamic',key='tr2_editor_'+mode,use_container_width=True,hide_index=True,column_config={'From':st.column_config.TextColumn('From'),'To':st.column_config.TextColumn('To'),field:st.column_config.TextColumn(field),'Distance':st.column_config.NumberColumn('Distance (m)',format='%.3f',min_value=0.0)})
+        end = (
+            c1.number_input('End Easting (m)', value=1100.000, format='%.3f', key='tr2_ee'),
+            c2.number_input('End Northing (m)', value=1100.000, format='%.3f', key='tr2_nn')
+        )
+
+    initial = closing = final = None
+    if mode == 'angle':
+        st.caption('Angles are clockwise from backsight to foresight at each From station in **DDD.MMSS** format. Leave the first Angle blank; supply the first leg bearing below.')
+        ac1, ac2, ac3 = st.columns(3)
+        with ac1:
+            initial = st.text_input('Known First Leg Bearing (DDD.MMSS)', '90.0000', key='tr2_initial')
+        with ac2:
+            apply_ang = st.checkbox('Apply Angular Closure Adjustment', key='tr2_angular')
+        if apply_ang:
+            with ac3:
+                closing = st.text_input('Closing Angle at Final Station (DDD.MMSS)', '90.0000', key='tr2_closing')
+            if end is not None:
+                final = st.text_input('Known Outgoing Bearing at Final Station (DDD.MMSS)', '0.0000', key='tr2_final')
+
+    field = mode.title()
+    cols = ['From', 'To', field, 'Distance']
+    sample = pd.DataFrame([
+        ['A', 'B', '90.0000' if mode == 'bearing' else '', 100.000],
+        ['B', 'C', '0.0000' if mode == 'bearing' else '90.0000', 100.000],
+        ['C', 'D', '270.0000' if mode == 'bearing' else '90.0000', 100.000],
+        ['D', 'A' if end is None else 'E', '180.0000' if mode == 'bearing' else '90.0000', 100.020]
+    ], columns=cols)
+
+    st.download_button(
+        '⬇️ Download Sample CSV Template (DDD.MMSS)',
+        sample.to_csv(index=False),
+        'Sample_2D_' + mode + '.csv',
+        'text/csv',
+        key='tr2_template'
+    )
+
+    st.markdown("---")
+    method = st.radio('Select Data Input Method:', ['✍️ Manual Key-in', '📁 Upload CSV / Excel File'], horizontal=True, key='tr2_input')
+
+    if method == '✍️ Manual Key-in':
+        df = st.data_editor(
+            pd.DataFrame({c: pd.Series(dtype='float64' if c == 'Distance' else 'str') for c in cols}),
+            num_rows='dynamic',
+            key='tr2_editor_' + mode,
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                'From': st.column_config.TextColumn('From'),
+                'To': st.column_config.TextColumn('To'),
+                field: st.column_config.TextColumn(f'{field} (DDD.MMSS)'),
+                'Distance': st.column_config.NumberColumn('Distance (m)', format='%.3f', min_value=0.0)
+            }
+        )
     else:
-        f=st.file_uploader('Upload observations',type=['csv','xlsx'],key='tr2_upload_'+mode)
-        if f is None: return
+        f = st.file_uploader('Upload Traverse File (.csv or .xlsx)', type=['csv', 'xlsx'], key='tr2_upload_' + mode)
+        if f is None:
+            return
         try:
-            df=pd.read_csv(f,dtype=str) if f.name.lower().endswith('.csv') else pd.read_excel(f,dtype=str)
-            df.columns=df.columns.str.strip(); st.dataframe(df)
-        except Exception as exc: st.error(str(exc)); return
-    df=clean_rows(df)
-    st.subheader('Live traverse diagram')
-    points,issue=preview_rows(df,start,mode,initial)
+            df = pd.read_csv(f, dtype=str) if f.name.lower().endswith('.csv') else pd.read_excel(f, dtype=str)
+            df.columns = df.columns.str.strip()
+            st.subheader(f"📋 Input Data Preview ({len(df)} Legs)")
+            st.dataframe(df, use_container_width=True, hide_index=True)
+        except Exception as exc:
+            st.error(str(exc))
+            return
+
+    df = clean_rows(df)
+
+    st.subheader('🗺️ Live Traverse Preview')
+    points, issue = preview_rows(df, start, mode, initial)
     if points:
-        show_diagram(st,[('Observed traverse',points,'#0075A8')],('End',*(end or start)))
+        show_diagram(st, [('Observed traverse', points, '#1E88E5')], ('End', *(end or start)))
         st.caption(f'{len(points)-1} complete connected legs plotted. Commit each cell with Enter or Tab.')
-    else: st.info('Enter the first complete observation to display the traverse line.')
-    if issue: st.warning(issue+' Preview displays only the preceding complete legs.')
-    if points and end is None and points[-1][0]!=points[0][0]:
+    else:
+        st.info('Enter the first complete observation to display the traverse line.')
+    if issue:
+        st.warning(issue + ' Preview displays only the preceding complete legs.')
+    if points and end is None and points[-1][0] != points[0][0]:
         st.caption(f'Closed loop: the final To station must be {points[0][0]}.')
-    signature=repr((project,kind,mode,start,end,initial,closing,final,df.to_json(orient='split')))
-    if st.button('Run Bowditch Adjustment',type='primary',key='tr2_run',disabled=df.empty):
-        st.session_state.pop('tr2_result',None)
+
+    signature = repr((proj_name, proj_date, proj_inst, proj_obs, kind, mode, start, end, initial, closing, final, df.to_json(orient='split')))
+    if st.button('🚀 Run 2D Bowditch Adjustment', type='primary', use_container_width=True, key='tr2_run', disabled=df.empty):
+        st.session_state.pop('tr2_result', None)
         try:
-            r=adjust_traverse(df,start,end,mode,initial,closing,final)
-            st.session_state['tr2_result']=(signature,r)
-        except (ValueError,TypeError,OverflowError) as exc: st.error(str(exc))
-    saved=st.session_state.get('tr2_result')
-    if not saved or saved[0]!=signature:
-        if saved: st.info('Inputs changed. Run the adjustment again to update results and report.')
+            r = adjust_traverse(df, start, end, mode, initial, closing, final)
+            st.session_state['tr2_result'] = (signature, r)
+            st.success('2D Bowditch Adjustment Complete!')
+        except (ValueError, TypeError, OverflowError) as exc:
+            st.error(str(exc))
+
+    saved = st.session_state.get('tr2_result')
+    if not saved or saved[0] != signature:
+        if saved:
+            st.info('Inputs changed. Run the adjustment again to update results and report.')
         return
-    r=saved[1]
-    st.success('Bowditch adjustment completed.')
-    st.subheader('Adjustment results'); st.dataframe(pd.DataFrame(summary(r),columns=['Parameter','Result']),hide_index=True)
-    st.subheader('Before and after adjustment'); show_diagram(st,result_series(r))
-    st.subheader('Adjusted coordinates'); st.dataframe(r['stations'].round(3),hide_index=True)
-    st.subheader('Observations and corrections'); st.dataframe(r['legs'].round(6),hide_index=True)
-    st.subheader('Export report')
-    st.download_button('Download PDF report',make_pdf(r,project),'2D_Traverse_Report.pdf','application/pdf',key='tr2_pdf')
-    st.download_button('Download adjusted coordinates CSV',r['stations'].to_csv(index=False,float_format='%.3f'),'2D_Traverse_Coordinates.csv','text/csv',key='tr2_csv')
+
+    r = saved[1]
+
+    # --- 1D-Styled Adjustment Statistical Summary ---
+    st.markdown("---")
+    st.subheader("📊 Adjustment Closure & Statistical Summary")
+    st.caption(
+        f"Method: Bowditch (Compass Rule) | Type: {'Closed Loop' if r['closed'] else 'Link'} | "
+        f"Mode: {r['mode'].title()} (DDD.MMSS) | Remaining Misclosure: {r['remaining']:.6f} m"
+    )
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Total Distance (m)", f"{r['total']:.3f}")
+    m2.metric("Linear Misclosure (m)", f"{r['misclosure']:.4f}")
+    m3.metric("Relative Precision", f"1:{r['precision']:,.0f}" if math.isfinite(r['precision']) else "Exact")
+    m4.metric("Angular Misclosure", f"{r['angular_error']*3600:.2f}\"" if r['angular_error'] is not None else "N/A")
+    m5.metric("Easting Misclosure (m)", f"{r['fe']:.4f}")
+    m6.metric("Northing Misclosure (m)", f"{r['fn']:.4f}")
+
+    with st.expander("📋 Full Closure & Parameter Summary Table", expanded=False):
+        st.dataframe(pd.DataFrame(summary(r), columns=['Parameter', 'Result']), use_container_width=True, hide_index=True)
+
+    # --- Side-by-Side Tables (Matches 1D Report Layout) ---
+    col_tbl1, col_tbl2 = st.columns([1, 1.35])
+    with col_tbl1:
+        st.subheader("📍 Adjusted Station Coordinates")
+        st.dataframe(
+            r['stations'],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Easting": st.column_config.NumberColumn("Adjusted Easting (m)", format="%.4f"),
+                "Northing": st.column_config.NumberColumn("Adjusted Northing (m)", format="%.4f"),
+            }
+        )
+
+    with col_tbl2:
+        st.subheader("📏 Adjusted Observations & Corrections")
+        st.dataframe(
+            r['legs'],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.4f"),
+                "dE (m)": st.column_config.NumberColumn("dE (m)", format="%.4f"),
+                "dN (m)": st.column_config.NumberColumn("dN (m)", format="%.4f"),
+                "cE (m)": st.column_config.NumberColumn("cE (m)", format="%.5f"),
+                "cN (m)": st.column_config.NumberColumn("cN (m)", format="%.5f"),
+                "Adj dE (m)": st.column_config.NumberColumn("Adj dE (m)", format="%.4f"),
+                "Adj dN (m)": st.column_config.NumberColumn("Adj dN (m)", format="%.4f"),
+                "Adj Distance (m)": st.column_config.NumberColumn("Adj Distance (m)", format="%.4f"),
+            }
+        )
+
+    st.subheader("🗺️ Before & After Traverse Plot")
+    show_diagram(st, result_series(r))
+
+    st.markdown("---")
+
+    # --- Download Buttons (Matches 1D Official PDF Report Button) ---
+    dl_col1, dl_col2 = st.columns(2)
+    with dl_col1:
+        pdf_bytes_2d = make_pdf(r, st.session_state["tr2_proj_meta"])
+        st.download_button(
+            label="📄 Download Official PDF Report with Header",
+            data=pdf_bytes_2d,
+            file_name=f"{custom_filename_2d}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+            key="tr2_pdf"
+        )
+    with dl_col2:
+        st.download_button(
+            label="📥 Download Adjusted Coordinates (.csv)",
+            data=r['stations'].to_csv(index=False, float_format='%.4f').encode('utf-8'),
+            file_name=f"{custom_filename_2d}_Coordinates.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key="tr2_csv"
+        )
