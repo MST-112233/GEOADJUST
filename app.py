@@ -1489,70 +1489,642 @@ with tab_traverse:
 # =========================================================
 with tab2:
     st.header("🛰️ 3D GNSS Vector Network Adjustment")
-    st.caption("MATLAB-Aligned Parametric 3D Geodetic Vector Least Squares Adjustment")
+    st.caption("Parametric 3D Geodetic Vector Least Squares Adjustment (Supports Baseline CSV/Excel & RINEX 2.x/3.x)")
 
-    col_3d_1, col_3d_2 = st.columns(2)
-    with col_3d_1:
-        stn_const_name = st.text_input("Fixed Station Name", value="SPGR", key="3d_const_name")
+    # --- Project Metadata Header (Matches 1D Report Style) ---
+    if "proj_meta_3d" not in st.session_state:
+        st.session_state["proj_meta_3d"] = {
+            "name": "3D GNSS Control Network",
+            "date": datetime.now().date(),
+            "instrument": "Dual-Frequency GNSS Receiver",
+            "observer": auth["username"],
+        }
+
+    meta3d = st.session_state["proj_meta_3d"]
+    st.subheader("📝 Project Information")
+    c3m1, c3m2, c3m3, c3m4 = st.columns(4)
+    with c3m1:
+        p3_name = st.text_input("Project Name", value=meta3d["name"], key="3d_proj_name")
+    with c3m2:
+        p3_date = st.date_input("Date", value=meta3d["date"], key="3d_proj_date")
+    with c3m3:
+        p3_inst = st.text_input("Instrument / Receiver", value=meta3d["instrument"], key="3d_proj_inst")
+    with c3m4:
+        p3_obs = st.text_input("Observer", value=meta3d["observer"], key="3d_proj_obs")
+
+    st.session_state["proj_meta_3d"] = {
+        "name": p3_name,
+        "date": p3_date,
+        "instrument": p3_inst,
+        "observer": p3_obs,
+    }
+
+    st.markdown("---")
+
+    # --- Input Method Selection: Baseline CSV/Excel OR RINEX 2.x/3.x ---
+    input_mode_3d = st.radio(
+        "Select 3D Observation Input Method:",
+        [
+            "📊 Upload Baseline File (.csv / .xlsx)",
+            "📡 Upload RINEX Files (Observation & Navigation 2.x / 3.x)",
+        ],
+        horizontal=True,
+        key="3d_input_mode",
+    )
+
+    df_input_3d = None
+    is_from_first_3d = False
+
+    if input_mode_3d == "📊 Upload Baseline File (.csv / .xlsx)":
         has_header_3d = st.checkbox("File contains a header row", value=True, key="3d_header")
-        custom_filename_3d = st.text_input("Output Filename Base", value="3D_GNSS_Adjustment_Results", key="3d_out_name")
+        uploaded_file_3d = st.file_uploader(
+            "Upload Baseline Vector File (.xlsx or .csv) [To, From, dX, dY, dZ, Var_X, Cov_XY, Cov_XZ, Var_Y, Cov_YZ, Var_Z]",
+            type=["xlsx", "csv"],
+            key="3d_file_uploader",
+        )
+        if uploaded_file_3d is not None:
+            try:
+                if uploaded_file_3d.name.lower().endswith(".csv"):
+                    df_input_3d = pd.read_csv(uploaded_file_3d, header=0 if has_header_3d else None)
+                else:
+                    df_input_3d = pd.read_excel(uploaded_file_3d, header=0 if has_header_3d else None)
+                st.session_state["df_baselines_3d_active"] = df_input_3d
+                st.session_state["3d_from_first_flag"] = False
+                st.subheader(f"📋 Input Baseline Vector Preview ({len(df_input_3d)} Baselines)")
+                st.dataframe(df_input_3d.head(15), use_container_width=True, hide_index=True)
+            except Exception as e:
+                st.error(f"Baseline file loading error: {e}")
 
-    with col_3d_2:
-        st.markdown("**Constrained Station Coordinates (ECEF)**")
-        col_x, col_y, col_z = st.columns(3)
-        with col_x:
-            const_x = st.number_input("X (m)", value=-1468840.4040, format="%.4f", step=0.0001, key="3d_x")
-        with col_y:
-            const_y = st.number_input("Y (m)", value=6203485.7950, format="%.4f", step=0.0001, key="3d_z")
-        with col_z:
-            const_z = st.number_input("Z (m)", value=200173.7140, format="%.4f", step=0.0001, key="3d_y")
+    else:
+        st.info("Upload two or more RINEX Observation files (`.obs`, `.o`, `.24o`, `.rnx`) and corresponding Broadcast Navigation file(s) (`.nav`, `.n`, `.24n`, `.rnx`). Both RINEX 2.x and 3.x are supported.")
+        r_col1, r_col2 = st.columns(2)
+        with r_col1:
+            rinex_obs_files = st.file_uploader(
+                "Upload RINEX Observation Files (2+ stations)",
+                accept_multiple_files=True,
+                key="rinex_obs_uploader",
+            )
+        with r_col2:
+            rinex_nav_files = st.file_uploader(
+                "Upload RINEX Navigation File(s)",
+                accept_multiple_files=True,
+                key="rinex_nav_uploader",
+            )
 
-    uploaded_file_3d = st.file_uploader("Upload Baseline Vector File (.xlsx or .csv)", type=["xlsx", "csv"], key="3d_file_uploader")
+        if rinex_obs_files and rinex_nav_files:
+            if st.button("⚙️ Process RINEX & Generate Baseline Vectors", use_container_width=True, key="btn_parse_rinex"):
+                with st.spinner("Parsing RINEX 2.x/3.x headers, ephemerides, and computing baseline vectors..."):
+                    try:
+                        df_rnx_bl, df_rnx_stn = process_rinex_network(rinex_obs_files, rinex_nav_files)
+                        st.session_state["df_baselines_3d_active"] = df_rnx_bl
+                        st.session_state["df_rinex_stn_summary"] = df_rnx_stn
+                        st.session_state["3d_from_first_flag"] = True
+                        st.success(f"Extracted {len(df_rnx_stn)} stations and {len(df_rnx_bl)} baseline vectors from RINEX files!")
+                    except Exception as e:
+                        st.error(f"RINEX processing error: {e}")
 
-    if uploaded_file_3d is not None:
-        try:
-            if uploaded_file_3d.name.endswith(".csv"):
-                df_input_3d = pd.read_csv(uploaded_file_3d, header=0 if has_header_3d else None)
-            else:
-                df_input_3d = pd.read_excel(uploaded_file_3d, header=0 if has_header_3d else None)
+        if "df_rinex_stn_summary" in st.session_state:
+            st.subheader("📡 Extracted RINEX Stations Summary")
+            st.dataframe(st.session_state["df_rinex_stn_summary"], use_container_width=True, hide_index=True)
 
-            st.subheader("📋 Input Vector Preview")
-            st.dataframe(df_input_3d.head(10), use_container_width=True)
+        if "df_baselines_3d_active" in st.session_state and st.session_state.get("3d_from_first_flag", False):
+            df_input_3d = st.session_state["df_baselines_3d_active"]
+            is_from_first_3d = True
+            st.subheader("📐 Computed RINEX Baseline Vectors & Variance-Covariance")
+            st.dataframe(df_input_3d, use_container_width=True, hide_index=True)
 
-            if st.button("🚀 Run 3D Adjustment", type="primary", use_container_width=True, key="btn_run_3d"):
-                with st.spinner("Computing 3D Least Squares..."):
-                    Ta_coords = [const_x, const_y, const_z]
-                    st.session_state["results_3d"] = adjust_3d_network(df_input_3d, const_name=stn_const_name, Ta=Ta_coords, jns=1)
+    if df_input_3d is None and "df_baselines_3d_active" in st.session_state:
+        df_input_3d = st.session_state["df_baselines_3d_active"]
+        is_from_first_3d = st.session_state.get("3d_from_first_flag", False)
+
+    st.markdown("---")
+
+    # --- Constrained / Fixed Stations Configuration (Single or Multiple) ---
+    st.subheader("📌 Constrained (Fixed) Station Configuration")
+    st.caption("Configure one or multiple fixed control stations with known ECEF (X, Y, Z) coordinates.")
+
+    # Auto-detect available station names from loaded baseline data if available
+    detected_stations = []
+    if df_input_3d is not None and len(df_input_3d.columns) >= 2:
+        s_a = df_input_3d.iloc[:, 0].astype(str).str.strip().tolist()
+        s_b = df_input_3d.iloc[:, 1].astype(str).str.strip().tolist()
+        for s in s_a + s_b:
+            if s and s not in detected_stations:
+                detected_stations.append(s)
+
+    if "fixed_stations_3d_df" not in st.session_state:
+        default_stn = detected_stations[0] if detected_stations else "SPGR"
+        st.session_state["fixed_stations_3d_df"] = pd.DataFrame([
+            {"Station": default_stn, "X (m)": -1468840.4040, "Y (m)": 6203485.7950, "Z (m)": 200173.7140}
+        ])
+
+    if detected_stations:
+        st.caption(f"Detected network stations: **{', '.join(detected_stations)}**")
+        if st.button("🔄 Auto-fill First Detected Station Name", key="btn_autofill_stn"):
+            st.session_state["fixed_stations_3d_df"].loc[0, "Station"] = detected_stations[0]
+            st.rerun()
+
+    edited_fixed_3d = st.data_editor(
+        st.session_state["fixed_stations_3d_df"],
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        key="fixed_stations_3d_editor",
+        column_config={
+            "Station": st.column_config.TextColumn("Fixed Station Name", required=True),
+            "X (m)": st.column_config.NumberColumn("Known X (m)", format="%.4f", required=True),
+            "Y (m)": st.column_config.NumberColumn("Known Y (m)", format="%.4f", required=True),
+            "Z (m)": st.column_config.NumberColumn("Known Z (m)", format="%.4f", required=True),
+        },
+    )
+
+    custom_filename_3d = st.text_input(
+        "Output Report Filename Base",
+        value=f"3D_Report_{p3_name.replace(' ', '_')}",
+        key="3d_out_name",
+    )
+
+    if df_input_3d is not None:
+        if st.button("🚀 Run 3D Network Adjustment", type="primary", use_container_width=True, key="btn_run_3d"):
+            with st.spinner("Computing 3D Parametric Least Squares Adjustment..."):
+                try:
+                    fixed_dict = {}
+                    for _, row in edited_fixed_3d.iterrows():
+                        s_name = str(row["Station"]).strip()
+                        if not s_name or s_name.lower() == "nan":
+                            continue
+                        if pd.isna(row["X (m)"]) or pd.isna(row["Y (m)"]) or pd.isna(row["Z (m)"]):
+                            raise ValueError(f"Missing X, Y, or Z coordinate for fixed station '{s_name}'.")
+                        fixed_dict[s_name] = [float(row["X (m)"]), float(row["Y (m)"]), float(row["Z (m)"])]
+
+                    if not fixed_dict:
+                        raise ValueError("Please define at least one fixed station with valid X, Y, Z coordinates.")
+
+                    st.session_state["fixed_stations_3d_df"] = edited_fixed_3d.copy()
+                    res3d = adjust_3d_network(
+                        df_input_3d,
+                        fixed_stations=fixed_dict,
+                        jns=1,
+                        from_first=is_from_first_3d,
+                    )
+                    st.session_state["results_3d"] = res3d
+                    st.session_state["custom_filename_3d"] = custom_filename_3d
+                    APP_REGISTRY[auth["room_id"]]["data_store"]["results_3d"] = res3d
                     st.success("3D Network Adjustment Complete!")
+                except Exception as e:
+                    st.error(f"3D Adjustment error: {e}")
 
-        except Exception as e:
-            st.error(f"Data loading error: {e}")
+    # Restore cached session result if available
+    if "results_3d" not in st.session_state and "results_3d" in APP_REGISTRY[auth["room_id"]]["data_store"]:
+        st.session_state["results_3d"] = APP_REGISTRY[auth["room_id"]]["data_store"]["results_3d"]
 
+    # =========================================================
+    # DISPLAY 3D RESULTS, NETWORK PLOT & 1D-STYLED PDF REPORT
+    # =========================================================
     if "results_3d" in st.session_state:
         res3d = st.session_state["results_3d"]
         st.markdown("---")
-        st.subheader("📊 3D Adjustment Summary Statistics")
-        m1, m2, m3, m4 = st.columns(4)
+        st.subheader("📊 Adjustment Statistical Summary (StarNet Format)")
+
+        m1, m2, m3, m4, m5, m6 = st.columns(6)
         m1.metric("Ref Variance (σ₀²)", f"{res3d['sigma0_sq']:.6f}")
-        m2.metric("Ref Std Dev (σ₀)", f"{res3d['sigma0']:.5f}")
-        m3.metric("Degrees of Freedom", res3d["dof"])
-        m4.metric("Sum VᵀPV", f"{res3d['vTpv']:.5f}")
+        m2.metric("Error Factor (σ₀)", f"{res3d['sigma0']:.4f}")
+        m3.metric("Unknowns", res3d.get("num_unknowns", "-"))
+        m4.metric("Redundant Obs (DOF)", res3d["dof"])
+        m5.metric("Chi-Square Test (5%)", res3d.get("chi2_status", "N/A"))
+        m6.metric("Sum Sq of StdRes (vᵀPv)", f"{res3d['vTpv']:.4f}")
 
-        excel_buffer_3d = io.BytesIO()
-        with pd.ExcelWriter(excel_buffer_3d, engine="openpyxl") as writer:
-            res3d["stations"].to_excel(writer, sheet_name="Adjusted Coordinates", index=False)
-            res3d["residuals"].to_excel(writer, sheet_name="Residuals", index=False)
+        if res3d.get("chi2_lower", 0.0) > 0:
+            st.info(f"Lower/Upper Bounds (Error Factor): {res3d['chi2_lower']:.3f} / {res3d['chi2_upper']:.3f}")
 
-        st.download_button(
-            label="📥 Save & Download 3D Excel Output (.xlsx)",
-            data=excel_buffer_3d.getvalue(),
-            file_name=f"{custom_filename_3d}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
+        # --- Tables ---
+        col_3d_tbl1, col_3d_tbl2 = st.columns(2)
+        with col_3d_tbl1:
+            st.subheader("📍 Adjusted Coordinates & Error Propagation")
+            st.dataframe(
+                res3d["stations"],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "X (m)": st.column_config.NumberColumn("X (m)", format="%.4f"),
+                    "Y (m)": st.column_config.NumberColumn("Y (m)", format="%.4f"),
+                    "Z (m)": st.column_config.NumberColumn("Z (m)", format="%.4f"),
+                    "σX (mm)": st.column_config.NumberColumn("σX (mm)", format="%.3f"),
+                    "σY (mm)": st.column_config.NumberColumn("σY (mm)", format="%.3f"),
+                    "σZ (mm)": st.column_config.NumberColumn("σZ (mm)", format="%.3f"),
+                    "95% CI 3D (mm)": st.column_config.NumberColumn("95% CI 3D (mm)", format="%.3f"),
+                },
+            )
 
+        with col_3d_tbl2:
+            st.subheader("📏 Adjusted Baselines & Residuals")
+            st.dataframe(
+                res3d["residuals"],
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "dX (m)": st.column_config.NumberColumn("dX (m)", format="%.4f"),
+                    "dY (m)": st.column_config.NumberColumn("dY (m)", format="%.4f"),
+                    "dZ (m)": st.column_config.NumberColumn("dZ (m)", format="%.4f"),
+                    "Length (m)": st.column_config.NumberColumn("Length (m)", format="%.3f"),
+                    "V_dX (m)": st.column_config.NumberColumn("V_dX (m)", format="%.5f"),
+                    "V_dY (m)": st.column_config.NumberColumn("V_dY (m)", format="%.5f"),
+                    "V_dZ (m)": st.column_config.NumberColumn("V_dZ (m)", format="%.5f"),
+                },
+            )
+
+        # --- Interactive Station & Baseline Network Plot ---
+        st.markdown("---")
+        st.subheader("🗺️ 3D GNSS Network Station & Baseline Plot")
+        try:
+            import plotly.graph_objects as go
+
+            stn_df_plot = res3d["stations"].copy()
+            res_df_plot = res3d["residuals"].copy()
+
+            # Convert ECEF (X, Y, Z) to Geodetic (Lat, Lon, h) for intuitive E-N-U / Geographic plotting
+            lats, lons, hs = [], [], []
+            for _, r in stn_df_plot.iterrows():
+                lat_d, lon_d, h_m = dt.cartesian_to_geo(float(r["X (m)"]), float(r["Y (m)"]), float(r["Z (m)"]), "WGS84")
+                lats.append(lat_d)
+                lons.append(lon_d)
+                hs.append(h_m)
+
+            stn_df_plot["Lat"] = lats
+            stn_df_plot["Lon"] = lons
+            stn_df_plot["Ell_H"] = hs
+
+            plot_view = st.radio(
+                "Select Network Plot View:",
+                ["🌐 2D Planimetric Network (Lon / Lat)", "🧊 3D Spatial Network (Lon / Lat / Height)"],
+                horizontal=True,
+                key="3d_plot_view_mode",
+            )
+
+            coord_lookup = {
+                row["Station"]: (row["Lon"], row["Lat"], row["Ell_H"], row["Status"], row["X (m)"], row["Y (m)"], row["Z (m)"])
+                for _, row in stn_df_plot.iterrows()
+            }
+
+            fig_3d = go.Figure()
+
+            if "2D" in plot_view:
+                # Draw baseline vectors
+                for _, bl in res_df_plot.iterrows():
+                    f_stn, t_stn = bl["From"], bl["To"]
+                    if f_stn in coord_lookup and t_stn in coord_lookup:
+                        x0, y0 = coord_lookup[f_stn][0], coord_lookup[f_stn][1]
+                        x1, y1 = coord_lookup[t_stn][0], coord_lookup[t_stn][1]
+                        v_mag_mm = math.sqrt(bl["V_dX (m)"] ** 2 + bl["V_dY (m)"] ** 2 + bl["V_dZ (m)"] ** 2) * 1000.0
+                        fig_3d.add_trace(go.Scatter(
+                            x=[x0, x1],
+                            y=[y0, y1],
+                            mode="lines",
+                            line=dict(color="#546E7A", width=2),
+                            hoverinfo="text",
+                            text=f"Baseline: {f_stn} → {t_stn}<br>Length: {bl['Length (m)']:.3f} m<br>|V|: {v_mag_mm:.2f} mm",
+                            showlegend=False,
+                        ))
+
+                # Plot Fixed Stations
+                fixed_sub = stn_df_plot[stn_df_plot["Status"] == "Fixed Constraint"]
+                if not fixed_sub.empty:
+                    fig_3d.add_trace(go.Scatter(
+                        x=fixed_sub["Lon"],
+                        y=fixed_sub["Lat"],
+                        mode="markers+text",
+                        name="Fixed Station",
+                        text=fixed_sub["Station"],
+                        textposition="top center",
+                        marker=dict(symbol="triangle-up", size=15, color="#D32F2F", line=dict(width=1.5, color="black")),
+                        hovertemplate="<b>%{text} (Fixed)</b><br>Lon: %{x:.6f}°<br>Lat: %{y:.6f}°<extra></extra>",
+                    ))
+
+                # Plot Adjusted Stations
+                adj_sub = stn_df_plot[stn_df_plot["Status"] != "Fixed Constraint"]
+                if not adj_sub.empty:
+                    fig_3d.add_trace(go.Scatter(
+                        x=adj_sub["Lon"],
+                        y=adj_sub["Lat"],
+                        mode="markers+text",
+                        name="Adjusted Station",
+                        text=adj_sub["Station"],
+                        textposition="top center",
+                        marker=dict(symbol="circle", size=12, color="#1E88E5", line=dict(width=1.5, color="white")),
+                        hovertemplate="<b>%{text} (Adjusted)</b><br>Lon: %{x:.6f}°<br>Lat: %{y:.6f}°<extra></extra>",
+                    ))
+
+                fig_3d.update_layout(
+                    title="3D GNSS Network Geometry (Planimetric View)",
+                    xaxis_title="Longitude (°)",
+                    yaxis_title="Latitude (°)",
+                    height=500,
+                    template="plotly_white",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                )
+            else:
+                # 3D Spatial View
+                for _, bl in res_df_plot.iterrows():
+                    f_stn, t_stn = bl["From"], bl["To"]
+                    if f_stn in coord_lookup and t_stn in coord_lookup:
+                        x0, y0, z0 = coord_lookup[f_stn][0], coord_lookup[f_stn][1], coord_lookup[f_stn][2]
+                        x1, y1, z1 = coord_lookup[t_stn][0], coord_lookup[t_stn][1], coord_lookup[t_stn][2]
+                        fig_3d.add_trace(go.Scatter3d(
+                            x=[x0, x1], y=[y0, y1], z=[z0, z1],
+                            mode="lines",
+                            line=dict(color="#546E7A", width=4),
+                            showlegend=False,
+                        ))
+
+                fixed_sub = stn_df_plot[stn_df_plot["Status"] == "Fixed Constraint"]
+                if not fixed_sub.empty:
+                    fig_3d.add_trace(go.Scatter3d(
+                        x=fixed_sub["Lon"], y=fixed_sub["Lat"], z=fixed_sub["Ell_H"],
+                        mode="markers+text",
+                        name="Fixed Station",
+                        text=fixed_sub["Station"],
+                        marker=dict(symbol="diamond", size=8, color="#D32F2F"),
+                    ))
+
+                adj_sub = stn_df_plot[stn_df_plot["Status"] != "Fixed Constraint"]
+                if not adj_sub.empty:
+                    fig_3d.add_trace(go.Scatter3d(
+                        x=adj_sub["Lon"], y=adj_sub["Lat"], z=adj_sub["Ell_H"],
+                        mode="markers+text",
+                        name="Adjusted Station",
+                        text=adj_sub["Station"],
+                        marker=dict(symbol="circle", size=7, color="#1E88E5"),
+                    ))
+
+                fig_3d.update_layout(
+                    title="3D GNSS Spatial Network Geometry",
+                    scene=dict(
+                        xaxis_title="Longitude (°)",
+                        yaxis_title="Latitude (°)",
+                        zaxis_title="Ellipsoidal Height (m)",
+                    ),
+                    height=550,
+                    template="plotly_white",
+                )
+
+            st.plotly_chart(fig_3d, use_container_width=True)
+
+        except Exception as plot_err:
+            st.warning(f"Could not render interactive network plot: {plot_err}")
+
+        # --- Official PDF Report (Styled identically to 1D Network Adjustment) ---
+        st.markdown("---")
+        from reportlab.lib.pagesizes import letter
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib import colors
+
+        def generate_3d_pdf_report(res_data, project_meta):
+            pdf_buffer = io.BytesIO()
+            doc = SimpleDocTemplate(
+                pdf_buffer,
+                pagesize=letter,
+                rightMargin=36,
+                leftMargin=36,
+                topMargin=36,
+                bottomMargin=36,
+            )
+            story = []
+            styles = getSampleStyleSheet()
+
+            title_style = ParagraphStyle(
+                "ReportTitle3D",
+                parent=styles["Heading1"],
+                fontSize=18,
+                textColor=colors.HexColor("#1E88E5"),
+                alignment=1,
+                spaceAfter=4,
+            )
+            subtitle_style = ParagraphStyle(
+                "ReportSubtitle3D",
+                parent=styles["Normal"],
+                fontSize=9,
+                textColor=colors.HexColor("#555555"),
+                alignment=1,
+                spaceAfter=12,
+            )
+            stat_label_style = ParagraphStyle(
+                "StatLabel3D",
+                parent=styles["Normal"],
+                fontSize=9,
+                leading=11,
+            )
+            tbl_header_style = ParagraphStyle(
+                "TblHeader3D",
+                parent=styles["Normal"],
+                fontSize=8.0,
+                leading=10,
+                textColor=colors.whitesmoke,
+                alignment=1,
+                fontName="Helvetica-Bold",
+            )
+            tbl_cell_style = ParagraphStyle(
+                "TblCell3D",
+                parent=styles["Normal"],
+                fontSize=8.0,
+                leading=10,
+                alignment=1,
+            )
+
+            # Title Banner (Matches 1D Report)
+            story.append(Paragraph("GEOADJUST — 3D GNSS Network Adjustment Report", title_style))
+            story.append(Paragraph("Geodetic Network Least Squares Adjustment System (StarNet-Aligned 3D Vector Model)", subtitle_style))
+            story.append(Spacer(1, 8))
+
+            # Project Metadata Box
+            meta_data = [
+                [
+                    Paragraph("<b>Project Name:</b>", stat_label_style),
+                    Paragraph(html_escape(str(project_meta.get("name", "-"))), stat_label_style),
+                    Paragraph("<b>Date:</b>", stat_label_style),
+                    Paragraph(html_escape(str(project_meta.get("date", "-"))), stat_label_style),
+                ],
+                [
+                    Paragraph("<b>Instrument:</b>", stat_label_style),
+                    Paragraph(html_escape(str(project_meta.get("instrument", "-"))), stat_label_style),
+                    Paragraph("<b>Observer:</b>", stat_label_style),
+                    Paragraph(html_escape(str(project_meta.get("observer", "-"))), stat_label_style),
+                ],
+            ]
+            t_meta = Table(meta_data, colWidths=[90, 180, 70, 200])
+            t_meta.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8F9FA")),
+                ("BOX", (0, 0), (-1, -1), 1, colors.HexColor("#DCDCDC")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("PADDING", (0, 0), (-1, -1), 5),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t_meta)
+            story.append(Spacer(1, 12))
+
+            # Table 1: Adjustment Statistical Summary
+            story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles["Heading2"]))
+            d_dof = res_data.get("dof", 0)
+            c_lo = res_data.get("chi2_lower", 0.0)
+            c_hi = res_data.get("chi2_upper", 0.0)
+            chi2_bounds_str = f"{c_lo:.3f} / {c_hi:.3f}" if c_lo > 0 else "N/A"
+            status = str(res_data.get("chi2_status", "N/A"))
+            status_color = "#008000" if status.startswith("Passed") else "#CC0000" if status.startswith("Failed") else "#555555"
+
+            stat_data = [
+                [
+                    Paragraph("Number of Stations:", stat_label_style),
+                    str(res_data.get("num_stations", "-")),
+                    Paragraph("Number of Baselines (3D):", stat_label_style),
+                    f"{res_data.get('num_obs', '-')} ({res_data.get('num_obs_eqs', '-')} eqs)",
+                ],
+                [
+                    Paragraph("Number of Unknowns:", stat_label_style),
+                    str(res_data.get("num_unknowns", "-")),
+                    Paragraph("Redundant Observations (DOF):", stat_label_style),
+                    str(d_dof),
+                ],
+                [
+                    Paragraph("Error Factor (sigma<sub>0</sub>):", stat_label_style),
+                    f"{res_data['sigma0']:.4f}",
+                    Paragraph("A Posteriori Variance (sigma<sub>0</sub><super>2</super>):", stat_label_style),
+                    f"{res_data['sigma0_sq']:.6f}",
+                ],
+                [
+                    Paragraph("Sum Sq of StdRes (v<super>T</super>Pv):", stat_label_style),
+                    f"{res_data['vTpv']:.4f}",
+                    Paragraph("Chi-Square Test (5%):", stat_label_style),
+                    Paragraph(f'<font color="{status_color}"><b>{html_escape(status)}</b></font>', stat_label_style),
+                ],
+                [
+                    Paragraph("Lower/Upper Bounds:", stat_label_style),
+                    chi2_bounds_str,
+                    Paragraph("Coordinate Frame:", stat_label_style),
+                    "ECEF (X, Y, Z)",
+                ],
+            ]
+            t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
+            t_stat.setStyle(TableStyle([
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FAFAFA")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("PADDING", (0, 0), (-1, -1), 5),
+                ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ]))
+            story.append(t_stat)
+            story.append(Spacer(1, 12))
+
+            # Table 2: Adjusted Coordinates & Error Propagation
+            story.append(Paragraph("<b>Adjusted Coordinates and Error Propagation (ECEF Meters / Std Dev mm)</b>", styles["Heading2"]))
+            stn_df = res_data["stations"]
+            stn_cols = ["Station", "X (m)", "Y (m)", "Z (m)", "σX (mm)", "σY (mm)", "σZ (mm)", "95% CI 3D (mm)", "Status"]
+            stn_headers = [Paragraph(c, tbl_header_style) for c in stn_cols]
+            stn_rows = []
+            for _, row in stn_df.iterrows():
+                stn_rows.append([
+                    Paragraph(html_escape(str(row["Station"])), tbl_cell_style),
+                    Paragraph(f"{float(row['X (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['Y (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['Z (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['σX (mm)']):.3f}", tbl_cell_style),
+                    Paragraph(f"{float(row['σY (mm)']):.3f}", tbl_cell_style),
+                    Paragraph(f"{float(row['σZ (mm)']):.3f}", tbl_cell_style),
+                    Paragraph(f"{float(row['95% CI 3D (mm)']):.3f}", tbl_cell_style),
+                    Paragraph(html_escape(str(row["Status"])), tbl_cell_style),
+                ])
+
+            t_stn = Table([stn_headers] + stn_rows, colWidths=[52, 72, 72, 72, 46, 46, 46, 58, 76], repeatRows=1)
+            t_stn.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9F9F9")]),
+            ]))
+            story.append(t_stn)
+            story.append(Spacer(1, 12))
+
+            # Table 3: Adjusted Baselines and Residuals
+            story.append(Paragraph("<b>Adjusted Baselines and Residuals (Meters)</b>", styles["Heading2"]))
+            res_df = res_data["residuals"]
+            res_cols = ["From", "To", "dX (m)", "dY (m)", "dZ (m)", "Length (m)", "V_dX (m)", "V_dY (m)", "V_dZ (m)"]
+            res_headers = [Paragraph(c, tbl_header_style) for c in res_cols]
+            res_rows = []
+            for _, row in res_df.iterrows():
+                res_rows.append([
+                    Paragraph(html_escape(str(row["From"])), tbl_cell_style),
+                    Paragraph(html_escape(str(row["To"])), tbl_cell_style),
+                    Paragraph(f"{float(row['dX (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['dY (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['dZ (m)']):.4f}", tbl_cell_style),
+                    Paragraph(f"{float(row['Length (m)']):.3f}", tbl_cell_style),
+                    Paragraph(f"{float(row['V_dX (m)']):.5f}", tbl_cell_style),
+                    Paragraph(f"{float(row['V_dY (m)']):.5f}", tbl_cell_style),
+                    Paragraph(f"{float(row['V_dZ (m)']):.5f}", tbl_cell_style),
+                ])
+
+            t_res = Table([res_headers] + res_rows, colWidths=[48, 48, 68, 68, 68, 62, 59, 59, 60], repeatRows=1)
+            t_res.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 3),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9F9F9")]),
+            ]))
+            story.append(t_res)
+
+            def add_header_footer_3d(canvas, document):
+                canvas.saveState()
+                canvas.setFont("Helvetica", 8)
+                canvas.setFillColor(colors.HexColor("#777777"))
+                canvas.drawString(36, 20, "GEOADJUST Geodetic Network Adjustment Toolkit — 3D GNSS Report")
+                canvas.drawRightString(576, 20, f"Page {document.page}")
+                canvas.restoreState()
+
+            doc.build(story, onFirstPage=add_header_footer_3d, onLaterPages=add_header_footer_3d)
+            return pdf_buffer.getvalue()
+
+        pdf_bytes_3d = generate_3d_pdf_report(res3d, st.session_state["proj_meta_3d"])
+        out_filename_3d = st.session_state.get("custom_filename_3d", "3D_GNSS_Adjustment_Report")
+
+        dl_3d_col1, dl_3d_col2 = st.columns(2)
+        with dl_3d_col1:
+            st.download_button(
+                label="📄 Download Official 3D PDF Report with Header",
+                data=pdf_bytes_3d,
+                file_name=f"{out_filename_3d}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+                key="dl_3d_pdf_btn",
+            )
+        with dl_3d_col2:
+            excel_buffer_3d = io.BytesIO()
+            with pd.ExcelWriter(excel_buffer_3d, engine="openpyxl") as writer:
+                res3d["stations"].to_excel(writer, sheet_name="Adjusted Coordinates", index=False)
+                res3d["residuals"].to_excel(writer, sheet_name="Residuals", index=False)
+
+            st.download_button(
+                label="📥 Download 3D Excel Output (.xlsx)",
+                data=excel_buffer_3d.getvalue(),
+                file_name=f"{out_filename_3d}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+                key="dl_3d_xlsx_btn",
+            )
 # =========================================================
-# TAB 3: REAL-TIME TRACKING
+# TAB 4: REAL-TIME TRACKING
 # =========================================================
 with tab3:
     st.header("📍 Real-Time Tracking & Room Collaboration")
@@ -1796,7 +2368,7 @@ with tab3:
 
 
 # =========================================================
-# TAB 4: DATUM TRANSFORMATION & MAP PROJECTION 
+# TAB 5: DATUM TRANSFORMATION & MAP PROJECTION 
 # =========================================================
 with tab4:
     st.header("🧭 Geodetic Datum Transformation & Map Projection")
