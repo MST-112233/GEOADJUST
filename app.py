@@ -1483,7 +1483,6 @@ with tab1:
 
 with tab_traverse:
     render_traverse()
-
 # =========================================================
 # TAB 3: 3D GNSS NETWORK ADJUSTMENT
 # =========================================================
@@ -1534,6 +1533,7 @@ with tab2:
 
     df_input_3d = None
     is_from_first_3d = False
+    detected_stations_3d = []
 
     if input_mode_3d == "📊 Upload Baseline File (.csv / .xlsx)":
         has_header_3d = st.checkbox("File contains a header row", value=True, key="3d_header")
@@ -1548,15 +1548,24 @@ with tab2:
                     df_input_3d = pd.read_csv(uploaded_file_3d, header=0 if has_header_3d else None)
                 else:
                     df_input_3d = pd.read_excel(uploaded_file_3d, header=0 if has_header_3d else None)
+
                 st.session_state["df_baselines_3d_active"] = df_input_3d
                 st.session_state["3d_from_first_flag"] = False
+
+                s_a = df_input_3d.iloc[:, 0].astype(str).str.strip().tolist()
+                s_b = df_input_3d.iloc[:, 1].astype(str).str.strip().tolist()
+                for s in s_a + s_b:
+                    if s and s not in detected_stations_3d:
+                        detected_stations_3d.append(s)
+                st.session_state["detected_stations_3d"] = detected_stations_3d
+
                 st.subheader(f"📋 Input Baseline Vector Preview ({len(df_input_3d)} Baselines)")
                 st.dataframe(df_input_3d.head(15), use_container_width=True, hide_index=True)
             except Exception as e:
                 st.error(f"Baseline file loading error: {e}")
 
     else:
-        st.info("Upload two or more RINEX Observation files (`.obs`, `.o`, `.24o`, `.rnx`) and corresponding Broadcast Navigation file(s) (`.nav`, `.n`, `.24n`, `.rnx`). Both RINEX 2.x and 3.x are supported.")
+        st.info("Upload two or more RINEX Observation files (`.obs`, `.o`, `.11O`, `.24o`, `.rnx`) and corresponding Broadcast Navigation file(s) (`.nav`, `.n`, `.11n`, `.24n`, `.rnx`). Both RINEX 2.x and 3.x are supported.")
         r_col1, r_col2 = st.columns(2)
         with r_col1:
             rinex_obs_files = st.file_uploader(
@@ -1571,6 +1580,14 @@ with tab2:
                 key="rinex_nav_uploader",
             )
 
+        # Immediately list stations from the uploaded RINEX observation filenames
+        if rinex_obs_files:
+            for of in rinex_obs_files:
+                stn_from_file = extract_station_name_from_filename(of.name)
+                if stn_from_file not in detected_stations_3d:
+                    detected_stations_3d.append(stn_from_file)
+            st.session_state["detected_stations_3d"] = detected_stations_3d
+
         if rinex_obs_files and rinex_nav_files:
             if st.button("⚙️ Process RINEX & Generate Baseline Vectors", use_container_width=True, key="btn_parse_rinex"):
                 with st.spinner("Parsing RINEX 2.x/3.x headers, ephemerides, and computing baseline vectors..."):
@@ -1579,6 +1596,7 @@ with tab2:
                         st.session_state["df_baselines_3d_active"] = df_rnx_bl
                         st.session_state["df_rinex_stn_summary"] = df_rnx_stn
                         st.session_state["3d_from_first_flag"] = True
+                        st.session_state["detected_stations_3d"] = df_rnx_stn["Station"].tolist()
                         st.success(f"Extracted {len(df_rnx_stn)} stations and {len(df_rnx_bl)} baseline vectors from RINEX files!")
                     except Exception as e:
                         st.error(f"RINEX processing error: {e}")
@@ -1597,44 +1615,88 @@ with tab2:
         df_input_3d = st.session_state["df_baselines_3d_active"]
         is_from_first_3d = st.session_state.get("3d_from_first_flag", False)
 
+    if not detected_stations_3d and "detected_stations_3d" in st.session_state:
+        detected_stations_3d = st.session_state["detected_stations_3d"]
+
     st.markdown("---")
 
-    # --- Constrained / Fixed Stations Configuration (Single or Multiple) ---
+    # --- Constrained (Fixed) Station Configuration in Latitude, Longitude & Height ---
     st.subheader("📌 Constrained (Fixed) Station Configuration")
-    st.caption("Configure one or multiple fixed control stations with known ECEF (X, Y, Z) coordinates.")
+    st.caption(
+        "Stations listed below are detected from your uploaded observation files. "
+        "Tick **Fixed?** for one or more control stations and enter their known **Latitude**, **Longitude**, and **Ellipsoidal Height (m)**."
+    )
 
-    # Auto-detect available station names from loaded baseline data if available
-    detected_stations = []
-    if df_input_3d is not None and len(df_input_3d.columns) >= 2:
-        s_a = df_input_3d.iloc[:, 0].astype(str).str.strip().tolist()
-        s_b = df_input_3d.iloc[:, 1].astype(str).str.strip().tolist()
-        for s in s_a + s_b:
-            if s and s not in detected_stations:
-                detected_stations.append(s)
+    ellipsoid_3d_name = st.selectbox(
+        "Reference Ellipsoid for Geodetic → ECEF Conversion:",
+        list(dt.ELLIPSOIDS.keys()),
+        index=0,
+        key="3d_ellipsoid_sel",
+    )
 
-    if "fixed_stations_3d_df" not in st.session_state:
-        default_stn = detected_stations[0] if detected_stations else "SPGR"
-        st.session_state["fixed_stations_3d_df"] = pd.DataFrame([
-            {"Station": default_stn, "X (m)": -1468840.4040, "Y (m)": 6203485.7950, "Z (m)": 200173.7140}
-        ])
+    # Sync station list automatically whenever uploaded observation files change
+    station_list_sig = tuple(detected_stations_3d)
+    if st.session_state.get("_last_3d_station_sig") != station_list_sig:
+        st.session_state["_last_3d_station_sig"] = station_list_sig
+        if detected_stations_3d:
+            # Pre-populate approximate Lat/Lon/H if RINEX summary exists, otherwise clean defaults
+            approx_geo_map = {}
+            if "df_rinex_stn_summary" in st.session_state:
+                for _, r_stn in st.session_state["df_rinex_stn_summary"].iterrows():
+                    lat_est, lon_est, h_est = dt.cartesian_to_geo(
+                        float(r_stn["Est. X (m)"]),
+                        float(r_stn["Est. Y (m)"]),
+                        float(r_stn["Est. Z (m)"]),
+                        ellipsoid_3d_name,
+                    )
+                    approx_geo_map[r_stn["Station"]] = (round(lat_est, 8), round(lon_est, 8), round(h_est, 4))
 
-    if detected_stations:
-        st.caption(f"Detected network stations: **{', '.join(detected_stations)}**")
-        if st.button("🔄 Auto-fill First Detected Station Name", key="btn_autofill_stn"):
-            st.session_state["fixed_stations_3d_df"].loc[0, "Station"] = detected_stations[0]
-            st.rerun()
+            rows_init = []
+            for idx_s, s_name in enumerate(detected_stations_3d):
+                lat_def, lon_def, h_def = approx_geo_map.get(s_name, (1.48333333, 103.75000000, 10.0000))
+                rows_init.append({
+                    "Fixed?": (idx_s == 0),  # First station checked as Fixed by default
+                    "Station": s_name,
+                    "Latitude (DD or DMS)": str(lat_def),
+                    "Longitude (DD or DMS)": str(lon_def),
+                    "Ellipsoidal Height (m)": float(h_def),
+                })
+            st.session_state["fixed_stations_geo_df"] = pd.DataFrame(rows_init)
+        else:
+            st.session_state["fixed_stations_geo_df"] = pd.DataFrame([
+                {
+                    "Fixed?": True,
+                    "Station": "SPGR",
+                    "Latitude (DD or DMS)": "1.81583333",
+                    "Longitude (DD or DMS)": "103.32083333",
+                    "Ellipsoidal Height (m)": 25.0000,
+                }
+            ])
 
-    edited_fixed_3d = st.data_editor(
-        st.session_state["fixed_stations_3d_df"],
+    edited_fixed_geo = st.data_editor(
+        st.session_state["fixed_stations_geo_df"],
         num_rows="dynamic",
         use_container_width=True,
         hide_index=True,
-        key="fixed_stations_3d_editor",
+        key="fixed_stations_geo_editor",
         column_config={
-            "Station": st.column_config.TextColumn("Fixed Station Name", required=True),
-            "X (m)": st.column_config.NumberColumn("Known X (m)", format="%.4f", required=True),
-            "Y (m)": st.column_config.NumberColumn("Known Y (m)", format="%.4f", required=True),
-            "Z (m)": st.column_config.NumberColumn("Known Z (m)", format="%.4f", required=True),
+            "Fixed?": st.column_config.CheckboxColumn("Fixed?", default=False),
+            "Station": st.column_config.TextColumn("Station Name", required=True),
+            "Latitude (DD or DMS)": st.column_config.TextColumn(
+                "Latitude (DD or DMS)",
+                help="Enter Decimal Degrees (e.g. 4.37215000) or DMS (e.g. 4° 22' 19.74\")",
+                required=True,
+            ),
+            "Longitude (DD or DMS)": st.column_config.TextColumn(
+                "Longitude (DD or DMS)",
+                help="Enter Decimal Degrees (e.g. 113.98412000) or DMS (e.g. 113° 59' 02.83\")",
+                required=True,
+            ),
+            "Ellipsoidal Height (m)": st.column_config.NumberColumn(
+                "Ellipsoidal Height (m)",
+                format="%.4f",
+                required=True,
+            ),
         },
     )
 
@@ -1646,27 +1708,59 @@ with tab2:
 
     if df_input_3d is not None:
         if st.button("🚀 Run 3D Network Adjustment", type="primary", use_container_width=True, key="btn_run_3d"):
-            with st.spinner("Computing 3D Parametric Least Squares Adjustment..."):
+            with st.spinner("Converting Geodetic (Lat, Lon, h) to ECEF & Computing 3D Least Squares..."):
                 try:
                     fixed_dict = {}
-                    for _, row in edited_fixed_3d.iterrows():
+                    fixed_geo_records = {}
+                    for _, row in edited_fixed_geo.iterrows():
+                        if not bool(row.get("Fixed?", False)):
+                            continue
                         s_name = str(row["Station"]).strip()
                         if not s_name or s_name.lower() == "nan":
                             continue
-                        if pd.isna(row["X (m)"]) or pd.isna(row["Y (m)"]) or pd.isna(row["Z (m)"]):
-                            raise ValueError(f"Missing X, Y, or Z coordinate for fixed station '{s_name}'.")
-                        fixed_dict[s_name] = [float(row["X (m)"]), float(row["Y (m)"]), float(row["Z (m)"])]
+
+                        lat_deg = parse_coordinate_to_deg(row["Latitude (DD or DMS)"])
+                        lon_deg = parse_coordinate_to_deg(row["Longitude (DD or DMS)"])
+                        if lat_deg is None or lon_deg is None or pd.isna(row["Ellipsoidal Height (m)"]):
+                            raise ValueError(f"Missing Latitude, Longitude, or Height for fixed station '{s_name}'.")
+
+                        h_val = float(row["Ellipsoidal Height (m)"])
+                        X_f, Y_f, Z_f = dt.geo_to_cartesian(lat_deg, lon_deg, h_val, ellipsoid_3d_name)
+                        fixed_dict[s_name] = [X_f, Y_f, Z_f]
+                        fixed_geo_records[s_name] = (lat_deg, lon_deg, h_val)
 
                     if not fixed_dict:
-                        raise ValueError("Please define at least one fixed station with valid X, Y, Z coordinates.")
+                        raise ValueError("Please tick 'Fixed?' for at least one control station and provide its Latitude, Longitude, and Height.")
 
-                    st.session_state["fixed_stations_3d_df"] = edited_fixed_3d.copy()
+                    st.session_state["fixed_stations_geo_df"] = edited_fixed_geo.copy()
                     res3d = adjust_3d_network(
                         df_input_3d,
                         fixed_stations=fixed_dict,
                         jns=1,
                         from_first=is_from_first_3d,
                     )
+
+                    # Append Geodetic (Lat, Lon, Ellipsoidal Height) columns to Adjusted Coordinates table
+                    lat_out_col, lon_out_col, h_out_col = [], [], []
+                    for _, s_row in res3d["stations"].iterrows():
+                        st_n = s_row["Station"]
+                        if st_n in fixed_geo_records:
+                            la, lo, hh = fixed_geo_records[st_n]
+                        else:
+                            la, lo, hh = dt.cartesian_to_geo(
+                                float(s_row["X (m)"]),
+                                float(s_row["Y (m)"]),
+                                float(s_row["Z (m)"]),
+                                ellipsoid_3d_name,
+                            )
+                        lat_out_col.append(round(la, 8))
+                        lon_out_col.append(round(lo, 8))
+                        h_out_col.append(round(hh, 4))
+
+                    res3d["stations"]["Latitude (°)"] = lat_out_col
+                    res3d["stations"]["Longitude (°)"] = lon_out_col
+                    res3d["stations"]["Ell. Height (m)"] = h_out_col
+
                     st.session_state["results_3d"] = res3d
                     st.session_state["custom_filename_3d"] = custom_filename_3d
                     APP_REGISTRY[auth["room_id"]]["data_store"]["results_3d"] = res3d
@@ -1709,6 +1803,9 @@ with tab2:
                     "X (m)": st.column_config.NumberColumn("X (m)", format="%.4f"),
                     "Y (m)": st.column_config.NumberColumn("Y (m)", format="%.4f"),
                     "Z (m)": st.column_config.NumberColumn("Z (m)", format="%.4f"),
+                    "Latitude (°)": st.column_config.NumberColumn("Latitude (°)", format="%.8f"),
+                    "Longitude (°)": st.column_config.NumberColumn("Longitude (°)", format="%.8f"),
+                    "Ell. Height (m)": st.column_config.NumberColumn("Ell. Height (m)", format="%.4f"),
                     "σX (mm)": st.column_config.NumberColumn("σX (mm)", format="%.3f"),
                     "σY (mm)": st.column_config.NumberColumn("σY (mm)", format="%.3f"),
                     "σZ (mm)": st.column_config.NumberColumn("σZ (mm)", format="%.3f"),
@@ -1742,17 +1839,16 @@ with tab2:
             stn_df_plot = res3d["stations"].copy()
             res_df_plot = res3d["residuals"].copy()
 
-            # Convert ECEF (X, Y, Z) to Geodetic (Lat, Lon, h) for intuitive E-N-U / Geographic plotting
-            lats, lons, hs = [], [], []
-            for _, r in stn_df_plot.iterrows():
-                lat_d, lon_d, h_m = dt.cartesian_to_geo(float(r["X (m)"]), float(r["Y (m)"]), float(r["Z (m)"]), "WGS84")
-                lats.append(lat_d)
-                lons.append(lon_d)
-                hs.append(h_m)
-
-            stn_df_plot["Lat"] = lats
-            stn_df_plot["Lon"] = lons
-            stn_df_plot["Ell_H"] = hs
+            if "Latitude (°)" not in stn_df_plot.columns:
+                lats, lons, hs = [], [], []
+                for _, r in stn_df_plot.iterrows():
+                    lat_d, lon_d, h_m = dt.cartesian_to_geo(float(r["X (m)"]), float(r["Y (m)"]), float(r["Z (m)"]), "WGS84")
+                    lats.append(lat_d)
+                    lons.append(lon_d)
+                    hs.append(h_m)
+                stn_df_plot["Latitude (°)"] = lats
+                stn_df_plot["Longitude (°)"] = lons
+                stn_df_plot["Ell. Height (m)"] = hs
 
             plot_view = st.radio(
                 "Select Network Plot View:",
@@ -1762,14 +1858,13 @@ with tab2:
             )
 
             coord_lookup = {
-                row["Station"]: (row["Lon"], row["Lat"], row["Ell_H"], row["Status"], row["X (m)"], row["Y (m)"], row["Z (m)"])
+                row["Station"]: (row["Longitude (°)"], row["Latitude (°)"], row["Ell. Height (m)"], row["Status"])
                 for _, row in stn_df_plot.iterrows()
             }
 
             fig_3d = go.Figure()
 
             if "2D" in plot_view:
-                # Draw baseline vectors
                 for _, bl in res_df_plot.iterrows():
                     f_stn, t_stn = bl["From"], bl["To"]
                     if f_stn in coord_lookup and t_stn in coord_lookup:
@@ -1786,12 +1881,11 @@ with tab2:
                             showlegend=False,
                         ))
 
-                # Plot Fixed Stations
                 fixed_sub = stn_df_plot[stn_df_plot["Status"] == "Fixed Constraint"]
                 if not fixed_sub.empty:
                     fig_3d.add_trace(go.Scatter(
-                        x=fixed_sub["Lon"],
-                        y=fixed_sub["Lat"],
+                        x=fixed_sub["Longitude (°)"],
+                        y=fixed_sub["Latitude (°)"],
                         mode="markers+text",
                         name="Fixed Station",
                         text=fixed_sub["Station"],
@@ -1800,12 +1894,11 @@ with tab2:
                         hovertemplate="<b>%{text} (Fixed)</b><br>Lon: %{x:.6f}°<br>Lat: %{y:.6f}°<extra></extra>",
                     ))
 
-                # Plot Adjusted Stations
                 adj_sub = stn_df_plot[stn_df_plot["Status"] != "Fixed Constraint"]
                 if not adj_sub.empty:
                     fig_3d.add_trace(go.Scatter(
-                        x=adj_sub["Lon"],
-                        y=adj_sub["Lat"],
+                        x=adj_sub["Longitude (°)"],
+                        y=adj_sub["Latitude (°)"],
                         mode="markers+text",
                         name="Adjusted Station",
                         text=adj_sub["Station"],
@@ -1823,7 +1916,6 @@ with tab2:
                     legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 )
             else:
-                # 3D Spatial View
                 for _, bl in res_df_plot.iterrows():
                     f_stn, t_stn = bl["From"], bl["To"]
                     if f_stn in coord_lookup and t_stn in coord_lookup:
@@ -1839,7 +1931,7 @@ with tab2:
                 fixed_sub = stn_df_plot[stn_df_plot["Status"] == "Fixed Constraint"]
                 if not fixed_sub.empty:
                     fig_3d.add_trace(go.Scatter3d(
-                        x=fixed_sub["Lon"], y=fixed_sub["Lat"], z=fixed_sub["Ell_H"],
+                        x=fixed_sub["Longitude (°)"], y=fixed_sub["Latitude (°)"], z=fixed_sub["Ell. Height (m)"],
                         mode="markers+text",
                         name="Fixed Station",
                         text=fixed_sub["Station"],
@@ -1849,7 +1941,7 @@ with tab2:
                 adj_sub = stn_df_plot[stn_df_plot["Status"] != "Fixed Constraint"]
                 if not adj_sub.empty:
                     fig_3d.add_trace(go.Scatter3d(
-                        x=adj_sub["Lon"], y=adj_sub["Lat"], z=adj_sub["Ell_H"],
+                        x=adj_sub["Longitude (°)"], y=adj_sub["Latitude (°)"], z=adj_sub["Ell. Height (m)"],
                         mode="markers+text",
                         name="Adjusted Station",
                         text=adj_sub["Station"],
@@ -1917,8 +2009,8 @@ with tab2:
             tbl_header_style = ParagraphStyle(
                 "TblHeader3D",
                 parent=styles["Normal"],
-                fontSize=8.0,
-                leading=10,
+                fontSize=7.5,
+                leading=9.5,
                 textColor=colors.whitesmoke,
                 alignment=1,
                 fontName="Helvetica-Bold",
@@ -1926,17 +2018,15 @@ with tab2:
             tbl_cell_style = ParagraphStyle(
                 "TblCell3D",
                 parent=styles["Normal"],
-                fontSize=8.0,
-                leading=10,
+                fontSize=7.5,
+                leading=9.5,
                 alignment=1,
             )
 
-            # Title Banner (Matches 1D Report)
             story.append(Paragraph("GEOADJUST — 3D GNSS Network Adjustment Report", title_style))
             story.append(Paragraph("Geodetic Network Least Squares Adjustment System (StarNet-Aligned 3D Vector Model)", subtitle_style))
             story.append(Spacer(1, 8))
 
-            # Project Metadata Box
             meta_data = [
                 [
                     Paragraph("<b>Project Name:</b>", stat_label_style),
@@ -1962,7 +2052,6 @@ with tab2:
             story.append(t_meta)
             story.append(Spacer(1, 12))
 
-            # Table 1: Adjustment Statistical Summary
             story.append(Paragraph("<b>Adjustment Statistical Summary</b>", styles["Heading2"]))
             d_dof = res_data.get("dof", 0)
             c_lo = res_data.get("chi2_lower", 0.0)
@@ -1999,8 +2088,8 @@ with tab2:
                 [
                     Paragraph("Lower/Upper Bounds:", stat_label_style),
                     chi2_bounds_str,
-                    Paragraph("Coordinate Frame:", stat_label_style),
-                    "ECEF (X, Y, Z)",
+                    Paragraph("Datum / Ellipsoid:", stat_label_style),
+                    html_escape(ellipsoid_3d_name),
                 ],
             ]
             t_stat = Table(stat_data, colWidths=[145, 125, 145, 125])
@@ -2014,26 +2103,27 @@ with tab2:
             story.append(t_stat)
             story.append(Spacer(1, 12))
 
-            # Table 2: Adjusted Coordinates & Error Propagation
-            story.append(Paragraph("<b>Adjusted Coordinates and Error Propagation (ECEF Meters / Std Dev mm)</b>", styles["Heading2"]))
+            # Table 2: Adjusted Coordinates & Error Propagation (ECEF + Geodetic)
+            story.append(Paragraph("<b>Adjusted Coordinates and Error Propagation</b>", styles["Heading2"]))
             stn_df = res_data["stations"]
-            stn_cols = ["Station", "X (m)", "Y (m)", "Z (m)", "σX (mm)", "σY (mm)", "σZ (mm)", "95% CI 3D (mm)", "Status"]
+            stn_cols = ["Station", "X (m)", "Y (m)", "Z (m)", "Lat (°)", "Lon (°)", "Ell. H (m)", "σX/Y/Z (mm)", "Status"]
             stn_headers = [Paragraph(c, tbl_header_style) for c in stn_cols]
             stn_rows = []
             for _, row in stn_df.iterrows():
+                sig_str = f"{float(row['σX (mm)']):.2f}/{float(row['σY (mm)']):.2f}/{float(row['σZ (mm)']):.2f}"
                 stn_rows.append([
                     Paragraph(html_escape(str(row["Station"])), tbl_cell_style),
                     Paragraph(f"{float(row['X (m)']):.4f}", tbl_cell_style),
                     Paragraph(f"{float(row['Y (m)']):.4f}", tbl_cell_style),
                     Paragraph(f"{float(row['Z (m)']):.4f}", tbl_cell_style),
-                    Paragraph(f"{float(row['σX (mm)']):.3f}", tbl_cell_style),
-                    Paragraph(f"{float(row['σY (mm)']):.3f}", tbl_cell_style),
-                    Paragraph(f"{float(row['σZ (mm)']):.3f}", tbl_cell_style),
-                    Paragraph(f"{float(row['95% CI 3D (mm)']):.3f}", tbl_cell_style),
+                    Paragraph(f"{float(row.get('Latitude (°)', 0.0)):.6f}", tbl_cell_style),
+                    Paragraph(f"{float(row.get('Longitude (°)', 0.0)):.6f}", tbl_cell_style),
+                    Paragraph(f"{float(row.get('Ell. Height (m)', 0.0)):.4f}", tbl_cell_style),
+                    Paragraph(sig_str, tbl_cell_style),
                     Paragraph(html_escape(str(row["Status"])), tbl_cell_style),
                 ])
 
-            t_stn = Table([stn_headers] + stn_rows, colWidths=[52, 72, 72, 72, 46, 46, 46, 58, 76], repeatRows=1)
+            t_stn = Table([stn_headers] + stn_rows, colWidths=[44, 66, 66, 66, 54, 56, 50, 74, 64], repeatRows=1)
             t_stn.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
                 ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
@@ -2042,8 +2132,8 @@ with tab2:
                 ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
                 ("TOPPADDING", (0, 0), (-1, -1), 5),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 3),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+                ("LEFTPADDING", (0, 0), (-1, -1), 2),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 2),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9F9F9")]),
             ]))
@@ -2123,6 +2213,7 @@ with tab2:
                 use_container_width=True,
                 key="dl_3d_xlsx_btn",
             )
+  
 # =========================================================
 # TAB 4: REAL-TIME TRACKING
 # =========================================================
