@@ -13,6 +13,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_autorefresh import st_autorefresh
 from streamlit_js_eval import get_geolocation, streamlit_js_eval
+from network_3d import adjust_3d_network, process_rinex_network
 
 from network_1d import adjust_1d_network
 from network_3d import adjust_3d_network
