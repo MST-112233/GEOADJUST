@@ -1,4 +1,6 @@
 """Occupation grouping, independent same-session vectors and minimum datum control."""
+import math, re
+from itertools import combinations
 import numpy as np
 import pandas as pd
 from network_3d import station_names
@@ -16,6 +18,60 @@ def to_llh(xyz):
     if not np.isfinite(xyz).all() or not 6e6<np.linalg.norm(xyz)<7e6: return [np.nan]*3
     lon,lat,h=Transformer.from_crs(4978,4979,always_xy=True).transform(*xyz)
     return [lat,lon,h]
+
+def decimal_to_dms(value, axis):
+    """DDD MM SS.sssss + hemisphere; round before splitting to carry 60 seconds."""
+    limit=90 if axis=="lat" else 180
+    try: v=float(value)
+    except (ValueError,TypeError): return ""
+    if not math.isfinite(v): return ""
+    if abs(v)>limit: raise ValueError(f"Invalid {axis} coordinate")
+    hemi=("S" if math.copysign(1,v)<0 else "N") if axis=="lat" else ("W" if math.copysign(1,v)<0 else "E")
+    ticks=round(abs(v)*3600*100000)
+    d,rest=divmod(ticks,3600*100000); m,sec=divmod(rest,60*100000)
+    return f"{d:03d} {m:02d} {sec/100000:08.5f} {hemi}"
+
+def dms_to_decimal(value, axis):
+    """Parse DDD MM SS, sign or N/S/E/W; also accept decimal degrees."""
+    if value is None or pd.isna(value) or not str(value).strip(): return np.nan
+    t=str(value).strip().upper()
+    t=t.translate(str.maketrans({c:" " for c in "°º'′"+chr(34)+"″"}))
+    hm=re.search(r"([NSEW])$",t)
+    hemi=hm.group(1) if hm else None
+    if hemi:
+        t=t[:hm.start()].strip()
+        if hemi not in (("N","S") if axis=="lat" else ("E","W")): raise ValueError(f"Incorrect hemisphere for {axis}")
+    parts=t.split()
+    if len(parts) not in (1,3): raise ValueError(f"Enter {axis} as DDD MM SS.sssss with hemisphere or sign")
+    try: vals=[float(v) for v in parts]
+    except ValueError: raise ValueError(f"Invalid {axis} coordinate") from None
+    if not np.isfinite(vals).all(): raise ValueError(f"Invalid {axis} coordinate")
+    negative=parts[0].startswith("-")
+    if hemi and ((negative and hemi in ("N","E")) or (parts[0].startswith("+") and hemi in ("S","W"))):
+        raise ValueError(f"Conflicting sign and hemisphere in {axis}")
+    if len(vals)==3:
+        deg,m,sec=vals
+        if abs(deg)!=int(abs(deg)) or not 0<=m<60 or not 0<=sec<60: raise ValueError(f"Invalid {axis}: minutes/seconds must be under 60")
+        mag=abs(deg)+m/60+sec/3600
+    else: mag=abs(vals[0])
+    if mag>(90 if axis=="lat" else 180): raise ValueError(f"Invalid {axis} coordinate range")
+    return -mag if negative or hemi in ("S","W") else mag
+
+def dms_table(table):
+    out=table.copy()
+    for col,axis in [("Latitude","lat"),("Longitude","lon")]:
+        out[col]=out[col].map(lambda v: decimal_to_dms(v,axis))
+    return out
+
+def decimal_table(table):
+    out=table.copy()
+    for col,axis in [("Latitude","lat"),("Longitude","lon")]:
+        values=[]
+        for _,r in out.iterrows():
+            try: values.append(dms_to_decimal(r[col],axis))
+            except ValueError as e: raise ValueError(f"{r.get('Station','Station')}: {e}") from e
+        out[col]=values
+    return out
 
 def group_occupations(info):
     """Greedy grouping by a shared common time interval (not mere transitive overlap)."""
@@ -46,32 +102,84 @@ class Forest:
         if x==y: return False
         self.parent[y]=x; return True
 
-def candidate_pairs(sessions,info):
-    rows=[]
-    for a in range(len(sessions)):
-        x=sessions.iloc[a]
-        for b in range(a+1,len(sessions)):
-            y=sessions.iloc[b]
-            if x["Session"]!=y["Session"] or x["Station"]==y["Station"]: continue
-            overlap=overlap_seconds(info[a],info[b])
-            if overlap<=0: continue
-            try: length=float(np.linalg.norm(to_xyz(*x[["Latitude","Longitude","Height"]])-to_xyz(*y[["Latitude","Longitude","Height"]])))
-            except ValueError: length=np.nan
-            rows.append({"Use":False,"Session":x["Session"],"From":x["Station"],"To":y["Station"],
-                         "Base occupation":int(a+1),"Rover occupation":int(b+1),"Overlap (min)":round(overlap/60,2),"Approx. length (m)":length})
-    df=pd.DataFrame(rows,columns=["Use","Session","From","To","Base occupation","Rover occupation","Overlap (min)","Approx. length (m)"])
-    if not df.empty:
-        forests={}
-        for i,row in df.sort_values(["Session","Approx. length (m)","Overlap (min)"],ascending=[True,True,False]).iterrows():
-            df.at[i,"Use"]=forests.setdefault(row["Session"],Forest()).add(row["From"],row["To"])
-    return df
+UNAVAILABLE="No common session"
+BASELINE_COLUMNS=["Use","From","To","Session","Available sessions","Baseline length (km)"]
 
-def validate_pairs(selected):
+def baseline_catalog(stations,info):
+    """Exactly one row per unordered station pair, with real occupation choices.
+
+    Session IDs are inferred from chronologically grouped occupations. An earlier
+    long occupation may support a later session only if it actually overlaps the
+    later occupation. For each pair/session, the longest overlap is selected,
+    with stable occupation-index tie breaking.
+    """
+    groups=group_occupations(info)
+    names=sorted(set(stations["Station"]))
+    by_name={n:[] for n in names}
+    for i,n in enumerate(stations["Station"]): by_name[n].append(i)
+    options={}; rows=[]
+    for a,b in combinations(names,2):
+        alternatives={}
+        for i in by_name[a]:
+            for j in by_name[b]:
+                overlap=overlap_seconds(info[i],info[j])
+                if overlap<=0: continue
+                later=max((i,j),key=lambda k:(info[k]["_start"],k))
+                sid=groups[later] if groups[i]!=groups[j] else groups[i]
+                choice={"a":i,"b":j,"session":sid,"overlap":overlap/60,
+                        "From":a,"To":b}
+                old=alternatives.get(sid)
+                if old is None or (choice["overlap"],-i,-j)>(old["overlap"],-old["a"],-old["b"]):
+                    alternatives[sid]=choice
+        options[(a,b)]=alternatives
+        ordered=sorted(alternatives,key=lambda k:(-alternatives[k]["overlap"],k))
+        row={"Use":False,"From":a,"To":b,"Session":ordered[0] if ordered else UNAVAILABLE,
+             "Available sessions":", ".join(sorted(alternatives)) if ordered else "None","Baseline length (km)":np.nan}
+        if ordered:
+            chosen=alternatives[ordered[0]]
+            try: row["Baseline length (km)"]=np.linalg.norm(to_xyz(*stations.iloc[chosen["a"]][["Latitude","Longitude","Height"]])-to_xyz(*stations.iloc[chosen["b"]][["Latitude","Longitude","Height"]]))/1000
+            except (ValueError,TypeError): pass
+        else:
+            try: row["Baseline length (km)"]=np.linalg.norm(to_xyz(*stations.iloc[by_name[a][0]][["Latitude","Longitude","Height"]])-to_xyz(*stations.iloc[by_name[b][0]][["Latitude","Longitude","Height"]]))/1000
+            except (ValueError,TypeError): pass
+        rows.append(row)
+    df=pd.DataFrame(rows,columns=BASELINE_COLUMNS)
     forests={}
-    for _,r in selected.iterrows():
-        if not forests.setdefault(r["Session"],Forest()).add(r["From"],r["To"]):
-            raise ValueError(f"Session {r['Session']} contains a closed loop or repeated station vector ({r['From']} – {r['To']}). Untick a baseline; close loops using another observation session.")
-    return [(int(r["Base occupation"])-1,int(r["Rover occupation"])-1) for _,r in selected.iterrows()]
+    # Prefer shorter vectors, then a real alternate session if the first closes a cycle.
+    for i,row in df.sort_values(["Baseline length (km)","From","To"],na_position="last").iterrows():
+        opts=options[(row["From"],row["To"])]
+        for sid in sorted(opts,key=lambda k:(-opts[k]["overlap"],k)):
+            if forests.setdefault(sid,Forest()).add(row["From"],row["To"]):
+                df.at[i,"Use"]=True;df.at[i,"Session"]=sid;break
+    return df,options
+
+def candidate_pairs(stations,info):
+    """Public table; use baseline_catalog when occupation choices are needed."""
+    return baseline_catalog(stations,info)[0]
+
+def resolve_baselines(selected,options,single=False):
+    """Resolve editable session choices to occupation indices; never fabricate overlap."""
+    forests={};seen=set();plan=[]
+    for idx,row in selected.reset_index(drop=True).iterrows():
+        a,b,sid=row["From"],row["To"],str(row["Session"])
+        k=(a,b)
+        if a>=b or k in seen: raise ValueError(f"Duplicate or reverse baseline: {a} – {b}")
+        seen.add(k); alt=options.get(k,{})
+        if not alt:
+            if single:
+                plan.append({"a":None,"b":None,"session":UNAVAILABLE,"overlap":None,
+                             "From":a,"To":b,"reason":"No overlapping observation files in the same time system"})
+                continue
+            raise ValueError(f"{a} – {b}: no overlapping observation session; untick this baseline.")
+        if sid not in alt:
+            raise ValueError(f"{a} – {b}: choose a valid session ({', '.join(sorted(alt))}).")
+        if not single and not forests.setdefault(sid,Forest()).add(a,b):
+            raise ValueError(f"Session {sid} contains a closed loop ({a} – {b}). Untick a baseline or choose another available session.")
+        plan.append(dict(alt[sid]))
+    return plan
+
+def validate_pairs(selected,options,single=False):
+    return resolve_baselines(selected,options,single)
 
 def components(df):
     f=Forest()
