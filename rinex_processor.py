@@ -160,6 +160,7 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
                 cfg.write_text("\n".join(f"{k} ={v}" for k,v in opts.items())+"\n",encoding="ascii")
                 cmd=[exe,"-k",str(cfg),"-p","3","-f",str(settings["freq_num"]),"-m",str(settings["elevation"]),
                      "-v",str(settings["ratio"]),"-c","-e","-t","-r",*map(str,xyz),"-o",str(out),obs[b],obs[a],*nav]
+                logs[tag+".conf"]=cfg.read_text()
                 proc=subprocess.run(cmd,cwd=root,capture_output=True,text=True,errors="replace",timeout=180)
                 logs[tag+".log"]=proc.stdout+"\n"+proc.stderr
                 logs[tag+".conf"]=cfg.read_text()
@@ -168,8 +169,14 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
                 r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
                 rows.append({"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":sid})
                 summary.update(quality,Result="Accepted")
-            except (ValueError,OSError,subprocess.TimeoutExpired) as e:
+            except subprocess.TimeoutExpired as e:
+                summary.update(Result="Rejected",Reason=f"RTKLIB exceeded {e.timeout} seconds for this baseline")
+                def as_text(v): return v.decode("utf-8",errors="replace") if isinstance(v,bytes) else str(v or "")
+                logs[tag+".log"]=as_text(e.stdout)+"\n"+as_text(e.stderr)+"\n"+summary["Reason"]
+                if out.exists(): logs[tag+".partial.pos"]=out.read_text(errors="replace")
+            except (ValueError,OSError) as e:
                 summary.update(Result="Rejected",Reason=str(e))
+                logs.setdefault(tag+".log",str(e))
             qc.append(summary)
             if progress: progress((idx+1)/len(pairs))
     return pd.DataFrame(rows,columns=COLS+["ID","Session"]),pd.DataFrame(qc),logs
