@@ -1,5 +1,5 @@
 """GEOADJUST GNSS workspace; import this module from the existing app.py."""
-import hashlib, io, json, zipfile
+import hashlib, io, json, threading, time, uuid, zipfile
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -24,6 +24,54 @@ def digest(*things):
         if not isinstance(t,bytes): t=str(t).encode()
         h.update(len(t).to_bytes(8,"big")); h.update(t)
     return h.hexdigest()
+
+@st.cache_resource(show_spinner=False)
+def _jobs():
+    """Process-wide registry of background processing jobs, keyed by browser session.
+
+    The Tracking tab auto-refreshes the whole script every 10 s, and Streamlit
+    aborts a running script on every rerun. Processing therefore runs in a
+    background thread that no rerun can interrupt; the UI only reads its state.
+    """
+    return {}
+
+def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta):
+    job={"sig":sig,"state":"running","done":0,"total":len(plans),"rows":[],"result":None,
+         "report":None,"error":"","started":time.time(),"loaded":False}
+    solver=solver.copy()
+    def work():
+        try:
+            def prog(f): job["done"]=int(round(f*len(plans)))
+            def part(rows): job["rows"]=list(rows)
+            vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,prog,atx,aliases,part)
+            job["result"]=(vectors,quality,logs)
+            job["report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,sig)
+            job["state"]="done"
+        except Exception as e:
+            job["error"]=f"{type(e).__name__}: {e}"
+            try:
+                if job["rows"]:
+                    quality=pd.DataFrame(job["rows"]); vectors=pd.DataFrame(columns=COLS+["ID","Session"]); logs={"error.txt":job["error"]}
+                    job["result"]=(vectors,quality,logs)
+                    job["report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,sig)
+            except Exception as e2: job["error"]+=f" | report: {type(e2).__name__}: {e2}"
+            job["state"]="failed"
+        job["finished"]=time.time()
+    threading.Thread(target=work,daemon=True,name="geoadjust-rtklib").start()
+    _jobs()[sid]=job
+    return job
+
+@st.fragment(run_every=2)
+def _job_monitor(sid):
+    """Live progress. Polls every 2 s and triggers one full rerun when the job ends."""
+    job=_jobs().get(sid)
+    if job is None: return
+    if job["state"]!="running":
+        st.rerun(); return
+    total=max(1,job["total"]); done=job["done"]
+    st.progress(min(1.,done/total),text=f"RTKLIB: {done} of {job['total']} baselines finished · {int(time.time()-job['started'])} s elapsed")
+    if job["rows"]:
+        st.dataframe(pd.DataFrame(job["rows"]).reindex(columns=["ID","From","To","Result","Reason"]),hide_index=True,use_container_width=True)
 
 @st.cache_data(show_spinner=False,max_entries=24)
 def cached_rinex(raw,name,expected): return inspect_rinex(raw,name,expected)
@@ -338,29 +386,26 @@ def _render_gnss_workflow(observer="",report_context=None):
             source_sig=digest(file_sig,solver.to_csv(index=False),chosen.to_csv(index=False),json.dumps(plans),json.dumps(settings),atx,single)
             verified=st.checkbox("I verified the antenna measurement methods, heights, session assignment and base coordinates.",key="g3_proc_verify_"+source_sig[:16])
             if len(plans)>30: st.caption("Large batch: processing is sequential and may take considerable time.")
-            if st.button("Process all baselines" if single else "Process selected baselines",key="g3_run",type="primary",disabled=not executable() or not plans or bool(issues) or bool(pair_error) or not systems or not verified):
+            sid=st.session_state.setdefault("g3_sid",uuid.uuid4().hex)
+            job=_jobs().get(sid)
+            running=bool(job and job["state"]=="running")
+            if st.button("Process all baselines" if single else "Process selected baselines",key="g3_run",type="primary",
+                         disabled=running or not executable() or not plans or bool(issues) or bool(pair_error) or not systems or not verified):
                 st.session_state.pop("g3_processed",None)
-                bar=st.progress(0.,text="Starting RTKLIB")
-                live=st.empty(); partial_rows=[]
-                def on_progress(f): bar.progress(min(1.,f),text=f"RTKLIB: {int(round(f*len(plans)))} of {len(plans)} baselines finished")
-                def on_partial(rows):
-                    partial_rows[:]=rows
-                    live.dataframe(pd.DataFrame(rows).reindex(columns=["ID","From","To","Result","Reason"]),hide_index=True,use_container_width=True)
-                vectors=quality=logs=None
-                try:
-                    with st.spinner(f"Running RTKLIB on {len(plans)} baseline(s). Do not change any input until this finishes."):
-                        vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,on_progress,atx if aliases else None,aliases,on_partial)
-                except Exception as e:
-                    st.error(f"Processing stopped: {type(e).__name__}: {e}")
-                    # Keep whatever finished so a report can still be produced.
-                    if partial_rows:
-                        quality=pd.DataFrame(partial_rows); vectors=pd.DataFrame(columns=COLS+["ID","Session"]); logs={"error.txt":str(e)}
-                if quality is not None:
-                    st.session_state["g3_processed"]=(source_sig,(vectors,quality,logs))
-                    # Save completed run artifacts once, before reruns or adjustment.
-                    with st.spinner("Preparing baseline processing downloads"):
-                        st.session_state["g3_last_processing_report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,source_sig)
-                live.empty(); bar.empty()
+                st.session_state.pop("g3_last_processing_report",None)
+                job=_start_job(sid,source_sig,ob,nb,solver,plans,settings,atx if aliases else None,aliases,proc_meta)
+                running=True
+            if running:
+                st.info("RTKLIB is running in the background. You can leave this page open; the report appears here automatically when it finishes.")
+                report_context["shown"]=True
+                _job_monitor(sid)
+                return
+            if job and job["state"] in ("done","failed") and not job["loaded"] and job["sig"]==source_sig:
+                job["loaded"]=True
+                if job["error"]: st.error(f"Processing stopped early: {job['error']}")
+                if job["result"] is not None:
+                    st.session_state["g3_processed"]=(source_sig,job["result"])
+                    if job["report"] is not None: st.session_state["g3_last_processing_report"]=job["report"]
             if st.session_state.get("g3_processed",(None,))[0]==source_sig:
                 df,qc,logs=st.session_state["g3_processed"][1]
                 occupations=solver.copy()
