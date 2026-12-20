@@ -101,16 +101,16 @@ def pdf_report(title,meta,sections,notes=()):
     return buf.getvalue()
 
 def processing_sections(baselines,qc,stations,summary):
-    accepted=int((qc["Result"]=="Accepted").sum()); rejected=len(qc)-accepted
+    accepted=int((qc["Result"]=="Accepted").sum()); rejected=int((qc["Result"]=="Rejected").sum()); unavailable=len(qc)-accepted-rejected
     occ=stations.copy()
     return [
-        ("Processing overview",pd.DataFrame([{"Attempted":len(qc),"Accepted":accepted,"Rejected":rejected,
+        ("Processing overview",pd.DataFrame([{"Requested":len(qc),"Attempted":accepted+rejected,"Accepted":accepted,"Rejected":rejected,"Not processed":unavailable,
                  "Fixed":int((qc.get("Quality",pd.Series(dtype=str))=="Fixed").sum()),"Float":int((qc.get("Quality",pd.Series(dtype=str))=="Float").sum())}])),
         ("Accepted baselines - local precision (1 sigma)",summary.rename(columns={"Satellites":"Sats","Ellipsoid distance (m)":"Ellip. dist. (m)","Azimuth (deg)":"Az. (deg)"})),
         ("Quality decisions",qc.reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Epoch GPST","Reason"])),
         ("Baseline occupation links",qc.reindex(columns=["ID","Session","Base occupation","Rover occupation","Input overlap (min)","Base observation","Rover observation"]).rename(columns={"Base occupation":"Base occ.","Rover occupation":"Rover occ."})),
-        ("Occupation details",occ.reindex(columns=["Occupation","Session","Station","Filename","Receiver","Antenna","Start","Latitude","Longitude","Height"])),
-        ("Antenna height and calibration",occ.reindex(columns=["Occupation","Station","Antenna","Method","Measured (m)","Header ARP (m)","ARP (m)","Up","East","North","Calibration"]).rename(columns={"Occupation":"Occ.","Up":"Solver Up (m)","East":"East (m)","North":"North (m)"})),
+        ("Occupation details",occ.reindex(columns=["Occupation","Station","Filename","Receiver","Antenna","Start","Latitude","Longitude","Height"])),
+        ("Antenna height and calibration",occ.reindex(columns=["Occupation","Station","Antenna","Method","Measured (m)","Header ARP (m)","ARP (m)","Up","Calibration"]).rename(columns={"Occupation":"Occ.","Up":"Solver Up (m)","East":"East (m)","North":"North (m)"})),
         ("Observed vectors (m) and covariance components (m²)",baselines.reindex(columns=["ID","dX","dY","dZ","Var_dX","Cov_dXdY","Cov_dXdZ","Var_dY","Cov_dYdZ","Var_dZ"])),
     ]
 
