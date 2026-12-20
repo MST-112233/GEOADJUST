@@ -1,16 +1,18 @@
 """GEOADJUST GNSS workspace; import this module from the existing app.py."""
-import hashlib, io, json, threading, time, uuid, zipfile
+import hashlib, io, json, threading, time, uuid
 import numpy as np
 import pandas as pd
 import streamlit as st
 from network_3d import COLS, normalize_baselines, station_names, loop_closures, adjust_3d_network
 from rinex_processor import file_bytes, inspect_rinex, process_pairs, executable
-from gnss_sessions import (to_xyz,to_llh,baseline_catalog,resolve_baselines,UNAVAILABLE,
+from gnss_sessions import (to_xyz,to_llh,baseline_catalog,resolve_baselines,UNAVAILABLE,session_options,
                            control_defaults,fixed_controls,dms_table,decimal_table,decimal_to_dms)
+from gnss_constraints import constraint_checks,vertical_blocks
 from gnss_antenna import (METHODS,HEADER_METHOD,MOUNT_METHOD,PHASE_METHOD,SPECIAL_METHODS,GEOMETRY_COLUMNS,OPTIONAL_COLUMNS,load_catalog,download_catalog,
                           parse_atx,select_model,geometry_for,read_geometry,identify_uploaded_atx,reduce_height,pair_antex)
-from gnss_reports import (excel_bytes,pdf_report,metadata_table,vector_summary,
-                          processing_sections,adjustment_sections,processing_artifacts)
+from gnss_reports import metadata_table,processing_artifacts,adjustment_artifacts
+
+USER_METHODS=[m for m in METHODS if m!=HEADER_METHOD]
 
 DEFAULT_AMBIGUITY_RATIO=3.0
 
@@ -88,8 +90,8 @@ def antenna_catalog(use_online):
 def uploaded_atx(raw,name): return parse_atx(raw,name)
 
 def coordinate_columns():
-    return {"Latitude":st.column_config.TextColumn("Latitude (DDD MM SS)",help="Example: 001 30 00.00000 N"),
-            "Longitude":st.column_config.TextColumn("Longitude (DDD MM SS)",help="Example: 103 30 00.00000 E"),
+    return {"Latitude":st.column_config.TextColumn("Latitude",help="Degrees minutes seconds, e.g. 1 30 00.00000 N"),
+            "Longitude":st.column_config.TextColumn("Longitude",help="Degrees minutes seconds, e.g. 103 30 00.00000 E"),
             "Height":st.column_config.NumberColumn("Ellipsoidal h (m)",format="%.4f")}
 
 def map_network(coords,edges,controls=None):
@@ -112,7 +114,7 @@ def map_network(coords,edges,controls=None):
             p,q=loc.loc[a],loc.loc[b]
             x.extend([p["Longitude"],q["Longitude"],None]);y.extend([p["Latitude"],q["Latitude"],None])
             labels.extend([f"{a} → {b}",f"{a} → {b}",None])
-        fig.add_trace(go.Scatter(x=x,y=y,mode="lines",name=str(session),text=labels,hovertemplate="%{text}<extra>%{fullData.name}</extra>",
+        fig.add_trace(go.Scatter(x=x,y=y,mode="lines",name=f"Session {session}" if str(session).isdigit() else str(session),text=labels,hovertemplate="%{text}<extra>%{fullData.name}</extra>",
                                   line=dict(width=3,color=qualitative.Dark24[j%24])))
     fixed=set(controls or [])
     for status,subset in [("Other stations",valid[~valid["Station"].isin(fixed)]),("Selected controls",valid[valid["Station"].isin(fixed)])]:
@@ -138,10 +140,13 @@ def first_coords(sessions):
     return coords
 
 def control_editor(edges,coords,key,mode_key):
-    mode=st.radio("Adjustment constraint",["Minimum","Maximum"],format_func=lambda x:"Minimum — one fixed station per connected network" if x=="Minimum" else "Maximum — multiple known controls",
+    mode=st.radio("Adjustment constraint (for the adjusted coordinates)",["Minimum","Maximum"],format_func=lambda x:"Minimum constraint — one fixed station" if x=="Minimum" else "Maximum constraint — multiple fixed stations",
                   horizontal=True,key=mode_key)
-    st.caption("Defaults are suggestions only: minimum = first valid coordinate per connected component; maximum = first two. Tick/untick either column. Only independently known marker coordinates should be held fixed; edit inaccurate coordinates here.")
-    table=st.data_editor(dms_table(control_defaults(edges,coords)),key=key,hide_index=True,disabled=["Station"],column_config=coordinate_columns(),use_container_width=True)
+    st.caption("Tick the stations to hold fixed in each constraint column. Defaults are only suggestions. The coordinates here are the KNOWN marker coordinates used for fixing and for the constraint checks, so correct any approximate values.")
+    table=st.data_editor(dms_table(control_defaults(edges,coords)),key=key,hide_index=True,disabled=["Station"],
+                         column_config={**coordinate_columns(),
+                                        "Minimum":st.column_config.CheckboxColumn("Minimum constraint",help="Fix one station per connected network"),
+                                        "Maximum":st.column_config.CheckboxColumn("Maximum constraint",help="Fix several known stations")},use_container_width=True)
     return mode,decimal_table(table)
 
 def choose_model(row,models,key_prefix):
@@ -152,7 +157,7 @@ def choose_model(row,models,key_prefix):
     model=select_model(models,name,serial); geometry=geometry_for(name); special={}
     needs_upload=(model is None and geometry is None) or method in SPECIAL_METHODS or (method==PHASE_METHOD and model is not None and "G01" not in model.pco)
     if needs_upload:
-        label=f"{row['Station']} (occupation {row['Occupation']}) — {name or 'Unknown antenna'}"
+        label=f"{row['Station']} — {name or 'Unknown antenna'}"
         files=st.file_uploader(label+" · upload ATX / CSV",type=["atx","gz","csv"],
                    accept_multiple_files=True,key=key_prefix+"_files",
                    help="For special measurement methods, include a CSV with verified method offset and radius.")
@@ -168,45 +173,50 @@ def choose_model(row,models,key_prefix):
         if model is None and geometry is None: raise ValueError("Upload matching ATX or antenna geometry CSV")
     return name,model,geometry,special
 
-def processing_downloads(report,last=False):
-    """Render download buttons before detailed tables. Data are a saved run,
-    not reconstructed from potentially changed form inputs."""
-    st.subheader("Baseline processing report downloads")
+def processing_downloads(report,last=False,sig=""):
+    """Processing results as a software-style table with Save tick boxes, plus a ZIP
+    (PDF + CSV). Data come from a saved run, not from possibly changed form inputs.
+    Returns the IDs ticked 'Save' (None when the run is shown read-only)."""
+    st.subheader("4. Baseline processing results")
     meta=report["meta"];counts=report["counts"];files=report["files"]
     st.caption(f"{meta.get('Project','GNSS project')} | {meta.get('Completed (UTC)','')} | {meta.get('Workflow','Baseline processing')}")
-    if last:
-        st.info("Last completed processing run. This report may not match the current form inputs.")
-    else:
-        st.success("Baseline processing finished. Your report is ready to download.")
-    columns=st.columns(4)
-    for col,(label,value) in zip(columns,counts.items()): col.metric(label,value)
-    # Each format is available independently; an error in one never hides others.
-    items=[("pdf","Download processing PDF","GEOADJUST_baseline_processing.pdf","application/pdf"),
-           ("excel","Download processing Excel","GEOADJUST_baseline_processing.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
-           ("qc_csv","Download processing QC CSV","GNSS_processing_QC.csv","text/csv"),
-           ("vectors_csv","Download baseline vectors CSV","GNSS_baseline_vectors.csv","text/csv"),
-           ("logs","Download solver logs","GNSS_processing_logs.zip","application/zip")]
-    for n in range(0,len(items),2):
-        cols=st.columns(2)
-        for col,(key,label,name,mime) in zip(cols,items[n:n+2]):
-            if key in files:
-                col.download_button(label,files[key],name,mime=mime,key="g3_report_download_"+key)
+    if last: st.info("Last completed processing run. This report may not match the current form inputs.")
+    else: st.success("Baseline processing finished. Your report is ready to download.")
+    for col,(label,value) in zip(st.columns(len(counts)),counts.items()): col.metric(label,value)
+    if "zip" in files:
+        st.download_button("Download baseline processing results (ZIP: PDF + CSV)",files["zip"],"GEOADJUST_baseline_processing.zip",
+                           mime="application/zip",key="g3_report_zip"+("_last" if last else ""),type="primary")
     if report["errors"]:
-        st.warning("One or more detailed report features could not be generated. Available downloads above still contain the completed results.")
+        st.warning("Part of the detailed report could not be generated. The ZIP still contains the available results.")
         with st.expander("Report generation diagnostics"):
             for part,msg in report["errors"].items(): st.text(f"{part}: {msg}")
-    if not report["summary"].empty:
-        st.dataframe(report["summary"],hide_index=True,use_container_width=True)
-    st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Reason"]),hide_index=True,use_container_width=True)
+    saved=None
+    summary=report["summary"]
+    if not summary.empty:
+        table=pd.DataFrame({"Save":True,"Observation":summary["Observation"],"Solution type":summary["Solution type"],
+                            "Horiz. precision (95%) (m)":summary["Horiz. precision (95%) (m)"],
+                            "Vert. precision (95%) (m)":summary["Vert. precision (95%) (m)"],
+                            "RMS (m)":summary["RMS (m)"],"Length (m)":summary["Length (m)"]})
+        cfg={c:st.column_config.NumberColumn(c,format="%.3f") for c in ["Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)"]}
+        if last:
+            st.dataframe(table.drop(columns="Save"),hide_index=True,use_container_width=True,column_config=cfg)
+        else:
+            edited=st.data_editor(table,key="g3_save_"+sig[:16],hide_index=True,disabled=[c for c in table if c!="Save"],
+                                  column_config={"Save":st.column_config.CheckboxColumn("Save"),**cfg},use_container_width=True)
+            saved=summary.loc[edited["Save"].to_numpy(bool),"ID"].tolist()
+            st.caption(f"{len(saved)} observations selected for saving. Only ticked baselines are used in the network adjustment.")
+    with st.expander("Quality decisions for every requested baseline",expanded=summary.empty):
+        st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Interval (s)","Reason"]),hide_index=True,use_container_width=True)
+    return saved
 
 def _render_gnss_workflow(observer="",report_context=None):
     a,b,c=st.columns(3)
     project=a.text_input("Project name","3D GNSS Control Network",key="g3_project")
     date=b.date_input("Survey date",key="g3_date")
-    frame=c.text_input("Reference frame / epoch","WGS 84 / specify epoch",key="g3_frame")
+    frame=c.text_input("Datum","WGS 84",key="g3_datum")
     mode=st.radio("Input method",["Import baseline CSV / Excel","Process RINEX observation + navigation"],horizontal=True,key="g3_mode")
-    meta={"Project":project,"Survey date":str(date),"Observer":observer,"Reference frame / epoch":frame,"Input method":mode}
-    df=None; qc=pd.DataFrame(); source_sig=""; coords={}; constraints=None; occupations=None
+    meta={"Project":project,"Survey date":str(date),"Observer":observer,"Datum":frame,"Input method":mode}
+    df=None; qc=pd.DataFrame(); source_sig=""; coords={}; constraints=None; occupations=None; save_ids=None; processing_report=None
     if mode.startswith("Import"):
         st.subheader("1. Import baseline vectors")
         st.caption("dX, dY, dZ = TO minus FROM in metres. Covariance elements in m².")
@@ -227,8 +237,7 @@ def _render_gnss_workflow(observer="",report_context=None):
             except Exception as e: st.error(str(e))
     else:
         st.subheader("1. Import GNSS observations")
-        if executable(): st.success("RTKLIB rnx2rtkp detected")
-        else: st.warning("RTKLIB rnx2rtkp not installed on server. CSV / Excel adjustment still works.")
+        if not executable(): st.warning("RTKLIB rnx2rtkp not installed on server. CSV / Excel adjustment still works.")
         a,b=st.columns(2)
         obs=a.file_uploader("RINEX observation files (2–20)",accept_multiple_files=True,key="g3_obs")
         nav=b.file_uploader("RINEX navigation files",accept_multiple_files=True,key="g3_nav")
@@ -257,16 +266,17 @@ def _render_gnss_workflow(observer="",report_context=None):
             rows=[]
             for i,x in enumerate(info):
                 lat,lon,h=to_llh(np.array([x[k] for k in "XYZ"],float))
-                method=HEADER_METHOD if np.isfinite(x["Up"]) else MOUNT_METHOD
                 rows.append({"Occupation":i+1,"Station":x["Station"],"Filename":x["Filename"],"Latitude":lat,"Longitude":lon,"Height":h,
-                             "Antenna":x["Antenna"],"Antenna serial":x["Antenna serial"],"Receiver":x["Receiver"],"Method":method,
+                             "Antenna":x["Antenna"],"Antenna serial":x["Antenna serial"],"Receiver":x["Receiver"],"Method":MOUNT_METHOD,
                              "Measured (m)":x["Up"],"Start":x["Start"]})
-            st.caption("Coordinates: DDD MM SS.sssss N/S/E/W. Edit station, filename label, coordinates, antenna type, measurement method and height. RINEX header H is already mark-to-ARP; correct the displayed height if necessary.")
+            st.caption("Coordinates: degrees minutes seconds with N/S/E/W. Edit station, filename label, coordinates, antenna type / serial, antenna method and height. The antenna height is read from the RINEX header; the default method is Bottom of antenna mount (CORS). Correct the height if necessary.")
             display=dms_table(pd.DataFrame(rows))
-            edited=st.data_editor(display,key="g3_sessions_v2_"+file_sig,hide_index=True,
+            edited=st.data_editor(display,key="g3_sessions_v3_"+file_sig,hide_index=True,
                       disabled=["Occupation","Receiver","Start"],use_container_width=True,
+                      column_order=["Station","Filename","Latitude","Longitude","Height","Antenna","Antenna serial","Receiver","Method","Measured (m)","Start"],
                       column_config={**coordinate_columns(),
-                           "Method":st.column_config.SelectboxColumn("Antenna height method",options=METHODS,required=True),
+                           "Antenna serial":st.column_config.TextColumn("Antenna serial",help="Read from the observation file header"),
+                           "Method":st.column_config.SelectboxColumn("Antenna method",options=USER_METHODS,required=True),
                            "Measured (m)":st.column_config.NumberColumn("Antenna height (m)",min_value=0.,max_value=100.,format="%.4f")})
             session=decimal_table(edited)
             for c in ["Station","Filename","Antenna","Antenna serial"]:
@@ -282,7 +292,7 @@ def _render_gnss_workflow(observer="",report_context=None):
             for i,row in session.iterrows():
                 status="❓ Upload ATX / CSV";label=row["Antenna"] or "Unknown"
                 try:
-                    name,model,geo,special=choose_model(row,models,"g3_ant_v2_"+file_sig+"_"+str(i))
+                    name,model,geo,special=choose_model(row,models,"g3_ant_v3_"+file_sig+"_"+str(i))
                     label=name or label
                     status="✅ ANTEX" if model else "✅ Geometry (nominal)"
                     models_by_row[i]=model
@@ -294,7 +304,7 @@ def _render_gnss_workflow(observer="",report_context=None):
                     height_errors[i]=str(e)
                     status="❓ "+str(e)
                     solver.loc[i,"Calibration"]="Unresolved"
-                statuses.append({"Station":row["Station"],"Occupation":int(row["Occupation"]),"Detected antenna":label,"Status":status})
+                statuses.append({"Station":row["Station"],"Detected antenna":label,"Status":status})
             st.dataframe(pd.DataFrame(statuses),hide_index=True,use_container_width=True)
             st.caption("✅ Found and used automatically. ❓ Requires matching file or verified measurement geometry. Nominal geometry is not full ANTEX PCV.")
             st.markdown("**Session baselines**")
@@ -305,22 +315,21 @@ def _render_gnss_workflow(observer="",report_context=None):
                 return
             if single: candidates["Use"]=True
             pair_key=digest(file_sig,tuple((a,b,tuple(sorted(opts))) for (a,b),opts in options.items()),single)[:20]
-            session_ids=sorted({sid for opts in options.values() for sid in opts})
-            selected=st.data_editor(candidates,key="g3_pairs_v2_"+pair_key,hide_index=True,
+            selected=st.data_editor(candidates,key="g3_pairs_v3_"+pair_key,hide_index=True,
                 disabled=[c for c in candidates if c not in (["Session"] if single else ["Use","Session"])],use_container_width=True,
-                column_config={"Session":st.column_config.SelectboxColumn("Session ID",options=session_ids+[UNAVAILABLE],required=True),
-                    "Baseline length (km)":st.column_config.NumberColumn("Baseline length (km)",format="%.4f"),
-                    "Available sessions":st.column_config.TextColumn("Available sessions",help="Only these observation sessions have overlapping data for this station pair.")})
+                column_config={"Session":st.column_config.SelectboxColumn("Session",options=session_options(options)+[UNAVAILABLE],required=True,
+                                   help="Choose session 1-5. Only sessions in which both stations were observed at the same time can be used; the default is the best available session."),
+                    "Baseline length (km)":st.column_config.NumberColumn("Baseline length (km)",format="%.4f")})
             if single: selected["Use"]=True
             chosen=selected[selected["Use"]].reset_index(drop=True)
             plans=[];pair_error=""
             try: plans=resolve_baselines(chosen,options,single)
             except ValueError as e: pair_error=str(e);st.error(pair_error)
-            st.caption(f"{len(coords)} unique stations · {len(candidates)} unique baselines. Lengths are approximate ECEF distances from input coordinates. Choose only a listed available session.")
+            st.caption(f"{len(coords)} unique stations · {len(candidates)} unique baselines. Lengths are approximate ECEF distances from the input coordinates.")
             if single:
                 st.info("All station pairs will be requested; the same-session loop restriction is disabled. Only the baseline processing report is generated. Pairs without overlap are listed as not processed.")
             else:
-                st.caption("Selected network vectors must remain open-loop within each session. Only another available observation session can close a network loop.")
+                st.caption("Each session must stay open-loop (no closed loop inside one session). Baselines of a later session close loops with session 1 or other sessions, which forms the network.")
             view=pd.DataFrame([{"Station":n,**dict(zip(["Latitude","Longitude","Height"],v))} for n,v in coords.items()])
             if chosen.empty:
                 st.info("Select at least one baseline.");return
@@ -338,23 +347,19 @@ def _render_gnss_workflow(observer="",report_context=None):
             st.subheader("3. Static processing settings")
             a,b,c=st.columns(3)
             freq=a.selectbox("Frequencies",[1,2,3],index=1,key="g3_freq")
-            mask=b.number_input("Elevation mask (°)",5,45,15,key="g3_mask")
+            mask=b.number_input("Elevation mask (°)",0,45,15,key="g3_mask")
             systems=c.multiselect("Constellations",["GPS","GLONASS","Galileo","BeiDou","QZSS"],default=["GPS"],key="g3_systems")
-            a,b=st.columns(2)
+            a,b,c=st.columns(3)
             ratio=DEFAULT_AMBIGUITY_RATIO
             sat=a.number_input("Minimum satellites",4,40,5,key="g3_sat")
-            sd=b.number_input("Maximum XYZ SD (m)",.001,2.,.10,.001,format="%.3f",key="g3_sd")
+            imode=b.selectbox("Interval",["Auto","Custom"],key="g3_interval_mode",
+                              help="Auto picks 5 s (up to 30 min of common data), 15 s (up to 2 h), 30 s (up to 12 h) or 60 s (longer). Custom: minimum 1 s.")
+            isec=c.number_input("Custom interval (s)",1,300,30,1,key="g3_interval_s",disabled=imode=="Auto")
+            interval=0 if imode=="Auto" else int(isec)
             allow=st.checkbox("Allow float solutions",False,key="g3_float")
-            a,b,c=st.columns(3)
-            interval=a.selectbox("Processing interval",[0,15,30,60],index=2,key="g3_interval",
-                                 format_func=lambda x:"All epochs (slowest)" if x==0 else f"{x} s",
-                                 help="Decimates observations before processing. 30 s is normal for static baselines and is much faster than 1 s data.")
-            timeout=b.number_input("Time limit per baseline (s)",30,900,120,30,key="g3_timeout")
-            max_km=c.number_input("Maximum baseline length (km, 0 = no limit)",0.,5000.,100.,10.,key="g3_maxkm",
-                                  help="Longer pairs are listed as 'Not processed' in the report. Broadcast-ephemeris single-baseline processing cannot resolve very long vectors.")
             involved={i for pair in plans for i in (pair["a"],pair["b"]) if i is not None}
             bases={pair["a"] for pair in plans if pair["a"] is not None}
-            issues=[f"Occupation {i+1}: {height_errors[i]}" for i in sorted(involved) if i in height_errors]
+            issues=[f"{solver.loc[i,'Station']}: {height_errors[i]}" for i in sorted(involved) if i in height_errors]
             atx,aliases=pair_antex({i:models_by_row.get(i) for i in involved})
             # Check GPS patterns used by the chosen number of frequencies; other
             # constellations depend on the RTKLIB build's frequency mapping.
@@ -362,7 +367,7 @@ def _render_gnss_workflow(observer="",report_context=None):
                 required=set(["G01","G02","G05"][:freq])
                 for i in sorted(involved):
                     m=models_by_row.get(i)
-                    if m and not required<=set(m.pco): issues.append(f"Occupation {i+1}: ANTEX lacks GPS pattern(s) {', '.join(sorted(required-set(m.pco)))}")
+                    if m and not required<=set(m.pco): issues.append(f"{solver.loc[i,'Station']}: ANTEX lacks GPS pattern(s) {', '.join(sorted(required-set(m.pco)))}")
             if systems!=["GPS"]: st.warning("Multi-constellation antenna signal mapping depends on RTKLIB version. Verify receiver calibrations and solution logs.")
             # Selected fixed controls are passed to the solver only in network mode.
             for i,row in solver.iterrows():
@@ -371,21 +376,19 @@ def _render_gnss_workflow(observer="",report_context=None):
                     solver.loc[i,["X","Y","Z"]]=xyz
                     if row["Station"] in explicit_coords: solver.loc[i,["Latitude","Longitude","Height"]]=explicit_coords[row["Station"]]
                 except ValueError:
-                    if i in bases: issues.append(f"Occupation {i+1}: base marker position is invalid")
-                if i in involved and not np.isfinite(row[["East","North"]].to_numpy(float)).all(): issues.append(f"Occupation {i+1}: invalid horizontal offset")
+                    if i in bases: issues.append(f"{row['Station']}: base marker position is invalid")
+                if i in involved and not np.isfinite(row[["East","North"]].to_numpy(float)).all(): issues.append(f"{row['Station']}: invalid horizontal offset")
             for msg in issues: st.error(msg)
             settings={"freq_num":freq,"frequency":{1:"l1",2:"l1+l2",3:"l1+l2+l5"}[freq],"elevation":mask,
                       "navsys":sum({"GPS":1,"GLONASS":4,"Galileo":8,"BeiDou":32,"QZSS":16}[s] for s in systems),
-                      "ratio":ratio,"min_sat":sat,"max_std":sd,"float":allow,
-                      "interval":int(interval),"timeout":float(timeout),"max_km":float(max_km) if max_km>0 else None,"workers":3}
+                      "ratio":ratio,"min_sat":sat,"max_std":1000.0,"float":allow,"interval":interval,"workers":3}
             proc_meta={**meta,"Processing":"Relative static, combined forward/backward; broadcast ephemeris",
                        "Frequencies":freq,"Constellations":", ".join(systems),"Elevation mask (deg)":mask,
-                       "Min ratio":ratio,"Min satellites":sat,"Max SD (m)":sd,"Float allowed":allow,"Catalogue":source,
-                       "Processing interval (s)":int(interval) or "All epochs","Time limit per baseline (s)":int(timeout),"Max baseline length (km)":max_km or "No limit",
+                       "Min ratio":ratio,"Min satellites":sat,"Float allowed":allow,"Catalogue":source,
+                       "Interval (s)":interval or "Auto",
                        "Workflow":"Single baseline processing only" if single else "Network baseline processing"}
             source_sig=digest(file_sig,solver.to_csv(index=False),chosen.to_csv(index=False),json.dumps(plans),json.dumps(settings),atx,single)
             verified=st.checkbox("I verified the antenna measurement methods, heights, session assignment and base coordinates.",key="g3_proc_verify_"+source_sig[:16])
-            if len(plans)>30: st.caption("Large batch: processing is sequential and may take considerable time.")
             sid=st.session_state.setdefault("g3_sid",uuid.uuid4().hex)
             job=_jobs().get(sid)
             running=bool(job and job["state"]=="running")
@@ -414,7 +417,8 @@ def _render_gnss_workflow(observer="",report_context=None):
                     report=processing_artifacts(proc_meta,df,qc,logs,solver,source_sig)
                     st.session_state["g3_last_processing_report"]=report
                 report_context["shown"]=True
-                processing_downloads(report)
+                processing_report=report
+                save_ids=processing_downloads(report,sig=source_sig)
                 if df.empty: st.warning("No baseline accepted. The processing report contains rejection reasons.")
                 if single or df.empty: return
             elif "g3_processed" in st.session_state: st.info("Inputs changed; process again for current results.")
@@ -423,17 +427,19 @@ def _render_gnss_workflow(observer="",report_context=None):
             return
 
     if df is None or df.empty: return
-    st.subheader("Baseline review and loop closure")
-    review=df.copy();review.insert(0,"Use",True)
-    chosen=st.data_editor(review,key="g3_review_"+source_sig[:16],disabled=list(df.columns),hide_index=True,use_container_width=True)
-    active=chosen.loc[chosen["Use"],list(df.columns)].reset_index(drop=True)
-    st.download_button("Export selected vectors (CSV)",active.to_csv(index=False),"GNSS_baselines.csv",key="g3_export_bl")
+    st.subheader("Selected baselines and loop closure")
+    if save_ids is not None:
+        active=df[df["ID"].isin(save_ids)].reset_index(drop=True)
+    else:
+        review=df.copy();review.insert(0,"Use",True)
+        chosen=st.data_editor(review,key="g3_review_"+source_sig[:16],disabled=list(df.columns),hide_index=True,use_container_width=True)
+        active=chosen.loc[chosen["Use"],list(df.columns)].reset_index(drop=True)
     if active.empty: st.info("Select at least one baseline.");return
     loops=loop_closures(active)
     if loops.empty: st.info("No network loop in the selected baseline set.")
     else: st.dataframe(loops,hide_index=True,use_container_width=True)
     st.warning(NOTES[1])
-    st.subheader("5. Fixed control and least-squares adjustment")
+    st.subheader("5. Adjustment constraint")
     if constraints is None:
         try: con_mode,con_table=control_editor(active,coords,"g3_import_controls_v2_"+digest(source_sig,station_names(active))[:16],"g3_import_mode")
         except ValueError as e: st.error(str(e));return
@@ -441,41 +447,85 @@ def _render_gnss_workflow(observer="",report_context=None):
     else:
         con_mode,con_table=constraints
         con_table=con_table[con_table["Station"].isin(station_names(active))].copy()
-        st.caption("The fixed-control ticks are taken from the station/session manager. Revisit that section to modify them.")
-        st.dataframe(dms_table(con_table),hide_index=True,use_container_width=True)
+        st.caption("The fixed-station ticks are taken from the station/session manager. Revisit that section to modify them.")
+        st.dataframe(dms_table(con_table),hide_index=True,use_container_width=True,
+                     column_config={"Minimum":st.column_config.CheckboxColumn("Minimum constraint"),"Maximum":st.column_config.CheckboxColumn("Maximum constraint")})
+    names=station_names(active)
+    st.markdown("**Constraint checks (automatic)**")
+    st.caption("Minimum: each station is fixed in turn and every other connected station is compared with its known coordinates. Maximum: several stations are fixed and the remaining stations are compared. Results include the 3D vector of each difference.")
+    a,b=st.columns(2)
+    run_min=a.checkbox("Minimum constraint — fix 1 station at a time",True,key="g3_run_min")
+    run_max=b.checkbox("Maximum constraint — fix several stations",True,key="g3_run_max")
+    sizes=[]
+    if run_max:
+        options=list(range(2,len(names)))
+        if options:
+            sizes=st.multiselect("Number of fixed stations (all combinations are checked)",options,default=[len(names)-1],key="g3_max_sizes_"+str(len(names)))
+            st.caption("The stations ticked in the Maximum constraint column are also checked as one extra case when fewer than all stations are ticked.")
+        else: st.caption("Maximum constraint checks need at least 3 stations.")
     conf=st.selectbox("Confidence level",[.90,.95,.99],index=1,format_func=lambda x:f"{x:.0%}",key="g3_conf")
     fixed={}; control_error=""
     try: fixed=fixed_controls(con_table,active,con_mode)
     except Exception as e: control_error=str(e);st.warning(control_error)
-    adj_sig=digest(source_sig,active.to_csv(index=False),con_table.to_csv(index=False),con_mode,conf,frame)
-    confirmed=st.checkbox("I confirmed the selected controls are independently known marker coordinates, reference frame and covariance assumptions.",key="g3_confirm_"+adj_sig[:16])
+    custom_fixed=con_table.loc[con_table["Maximum"].astype(bool),"Station"].tolist()
+    adj_sig=digest(source_sig,active.to_csv(index=False),con_table.to_csv(index=False),con_mode,conf,frame,run_min,run_max,sizes)
+    confirmed=st.checkbox("I confirmed the selected controls are independently known marker coordinates, datum and covariance assumptions.",key="g3_confirm_"+adj_sig[:16])
     if st.button("Run 3D least-squares adjustment",key="g3_adjust",type="primary",disabled=not confirmed or bool(control_error)):
         st.session_state.pop("g3_adjusted",None)
-        try: st.session_state["g3_adjusted"]=(adj_sig,adjust_3d_network(active,fixed,conf))
+        try:
+            res=adjust_3d_network(active,fixed,conf)
+            checks=None
+            if run_min or run_max:
+                known={}
+                for _,row in con_table.iterrows():
+                    try: known[row["Station"]]=to_xyz(row["Latitude"],row["Longitude"],row["Height"])
+                    except (ValueError,TypeError): pass
+                try:
+                    with st.spinner("Running minimum / maximum constraint checks"):
+                        checks=constraint_checks(active,known,conf,run_min,run_max,sizes,custom_fixed)
+                except Exception as e: st.warning(f"Constraint checks were not run: {e}")
+            meta_adj={**meta,"Constraint":con_mode,"Confidence":f"{conf:.0%}"}
+            art=adjustment_artifacts(meta_adj,res,active,con_table,con_mode,checks,processing_report)
+            st.session_state["g3_adjusted"]=(adj_sig,res,checks,art)
         except Exception as e: st.error(f"Adjustment failed: {e}")
     if st.session_state.get("g3_adjusted",(None,))[0]!=adj_sig:return
-    r=st.session_state["g3_adjusted"][1];s=r["stats"]
+    _,r,checks,art=st.session_state["g3_adjusted"];s=r["stats"]
     st.subheader("6. Adjusted network and reports")
+    has_processing=bool(processing_report)
+    if "zip" in art["files"]:
+        st.download_button("Download results (ZIP: "+("baseline processing + adjustment" if has_processing else "adjustment")+" PDF + CSV)",art["files"]["zip"],
+                           "GEOADJUST_3D_results.zip",mime="application/zip",key="g3_results_zip",type="primary")
+    if art["errors"]:
+        with st.expander("Report generation diagnostics"):
+            for part,msg in art["errors"].items(): st.text(f"{part}: {msg}")
     a,b,c,d=st.columns(4)
     a.metric("Stations",s["Stations"]);b.metric("DOF",s["Degrees of freedom"]);c.metric("Variance factor",f"{s['Variance factor']:.4f}" if s["Degrees of freedom"] else "N/A");d.metric("Chi-square",s["Chi-square"])
     if s["Chi-square"]=="Failed": st.warning("Global test failed; review weights, residuals and controls before use.")
     if s["Unknown parameters"]==0: st.info("All stations held fixed. This is a residual consistency check, not estimation of new coordinates.")
-    st.dataframe(r["stations"][["Station","Status","Latitude (deg)","Longitude (deg)","Ellipsoidal h (m)","sE (mm)","sN (mm)","sU (mm)"]],hide_index=True,use_container_width=True)
+    st.dataframe(dms_table(r["stations"].rename(columns={"Latitude (deg)":"Latitude","Longitude (deg)":"Longitude"}))[["Station","Status","Latitude","Longitude","Ellipsoidal h (m)","sE (mm)","sN (mm)","sU (mm)"]],hide_index=True,use_container_width=True)
     view=r["stations"].rename(columns={"Latitude (deg)":"Latitude","Longitude (deg)":"Longitude","Ellipsoidal h (m)":"Height"})
     map_network(view,active,list(fixed))
+    if checks:
+        st.subheader("Constraint check summary (3D vector)")
+        st.dataframe(checks["overview"],hide_index=True,use_container_width=True)
+        fmt={c:st.column_config.NumberColumn(c,format="%.4f") for c in ["Mean 3D (m)","RMS 3D (m)","Max 3D (m)"]}
+        for series in ("Minimum","Maximum"):
+            sm=checks["summary"][checks["summary"]["Constraint"]==series]
+            if sm.empty: continue
+            st.markdown(f"**{series} constraint**")
+            st.dataframe(sm.drop(columns=["Constraint"]),hide_index=True,use_container_width=True,column_config=fmt)
+        if checks["skipped"]: st.caption("No usable known coordinates for: "+", ".join(checks["skipped"])+" (not fixed or checked).")
+        with st.expander("Known, estimated and difference for each checked station"):
+            for case,g in checks["detail"].groupby("Case",sort=False):
+                st.markdown(f"**{case} — fixed station(s): {g['Fixed station(s)'].iloc[0]}**")
+                cols=st.columns(min(3,len(g)))
+                for n,(name,blk) in enumerate(vertical_blocks(g)):
+                    with cols[n%len(cols)]:
+                        st.caption(f"Station: {name}")
+                        st.dataframe(blk.set_index(""),use_container_width=True,column_config={c:st.column_config.NumberColumn(c,format="%.4f") for c in ["X (m)","Y (m)","Z (m)"]})
     with st.expander("Full coordinates and precision"): st.dataframe(r["stations"],hide_index=True,use_container_width=True)
     with st.expander("Residuals",expanded=True): st.dataframe(r["residuals"],hide_index=True,use_container_width=True)
     with st.expander("Adjustment statistics"): st.dataframe(metadata_table(s).astype(str),hide_index=True)
-    meta={**meta,"Constraint":con_mode,"Confidence":f"{conf:.0%}"}
-    sections=adjustment_sections(r,active,con_table)
-    tables={"Project":metadata_table(meta),"Input baselines":active,"Controls":con_table,"Adjusted coordinates":r["stations"],
-            "Residuals":sections[-2][1],"Loop closures":r["loops"],"Statistics":metadata_table(s),
-            "Coordinate covariance":r["coordinate_covariance"],"Processing QC":qc}
-    if occupations is not None: tables["Occupations"]=occupations
-    a,b,c=st.columns(3)
-    a.download_button("Download adjustment PDF",pdf_report("3D network adjustment report",meta,sections,NOTES),"GEOADJUST_adjustment.pdf",mime="application/pdf",key="g3_pdf")
-    b.download_button("Download adjustment Excel",excel_bytes(tables),"GEOADJUST_adjustment.xlsx",key="g3_xlsx")
-    c.download_button("Download coordinate CSV",r["stations"].to_csv(index=False),"GNSS_adjusted_coordinates.csv",key="g3_coordcsv")
 
 
 def render_gnss(observer=""):
