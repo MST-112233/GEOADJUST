@@ -297,6 +297,13 @@ def _render_gnss_workflow(observer="",report_context=None):
             sat=a.number_input("Minimum satellites",4,40,5,key="g3_sat")
             sd=b.number_input("Maximum XYZ SD (m)",.001,2.,.10,.001,format="%.3f",key="g3_sd")
             allow=st.checkbox("Allow float solutions",False,key="g3_float")
+            a,b,c=st.columns(3)
+            interval=a.selectbox("Processing interval",[0,15,30,60],index=2,key="g3_interval",
+                                 format_func=lambda x:"All epochs (slowest)" if x==0 else f"{x} s",
+                                 help="Decimates observations before processing. 30 s is normal for static baselines and is much faster than 1 s data.")
+            timeout=b.number_input("Time limit per baseline (s)",30,900,120,30,key="g3_timeout")
+            max_km=c.number_input("Maximum baseline length (km, 0 = no limit)",0.,5000.,100.,10.,key="g3_maxkm",
+                                  help="Longer pairs are listed as 'Not processed' in the report. Broadcast-ephemeris single-baseline processing cannot resolve very long vectors.")
             involved={i for pair in plans for i in (pair["a"],pair["b"]) if i is not None}
             bases={pair["a"] for pair in plans if pair["a"] is not None}
             issues=[f"Occupation {i+1}: {height_errors[i]}" for i in sorted(involved) if i in height_errors]
@@ -321,23 +328,39 @@ def _render_gnss_workflow(observer="",report_context=None):
             for msg in issues: st.error(msg)
             settings={"freq_num":freq,"frequency":{1:"l1",2:"l1+l2",3:"l1+l2+l5"}[freq],"elevation":mask,
                       "navsys":sum({"GPS":1,"GLONASS":4,"Galileo":8,"BeiDou":32,"QZSS":16}[s] for s in systems),
-                      "ratio":ratio,"min_sat":sat,"max_std":sd,"float":allow}
+                      "ratio":ratio,"min_sat":sat,"max_std":sd,"float":allow,
+                      "interval":int(interval),"timeout":float(timeout),"max_km":float(max_km) if max_km>0 else None,"workers":3}
             proc_meta={**meta,"Processing":"Relative static, combined forward/backward; broadcast ephemeris",
                        "Frequencies":freq,"Constellations":", ".join(systems),"Elevation mask (deg)":mask,
                        "Min ratio":ratio,"Min satellites":sat,"Max SD (m)":sd,"Float allowed":allow,"Catalogue":source,
+                       "Processing interval (s)":int(interval) or "All epochs","Time limit per baseline (s)":int(timeout),"Max baseline length (km)":max_km or "No limit",
                        "Workflow":"Single baseline processing only" if single else "Network baseline processing"}
             source_sig=digest(file_sig,solver.to_csv(index=False),chosen.to_csv(index=False),json.dumps(plans),json.dumps(settings),atx,single)
             verified=st.checkbox("I verified the antenna measurement methods, heights, session assignment and base coordinates.",key="g3_proc_verify_"+source_sig[:16])
             if len(plans)>30: st.caption("Large batch: processing is sequential and may take considerable time.")
             if st.button("Process all baselines" if single else "Process selected baselines",key="g3_run",type="primary",disabled=not executable() or not plans or bool(issues) or bool(pair_error) or not systems or not verified):
                 st.session_state.pop("g3_processed",None)
-                bar=st.progress(0.)
-                with st.spinner("Running RTKLIB relative static processing"):
-                    vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,bar.progress,atx if aliases else None,aliases)
-                st.session_state["g3_processed"]=(source_sig,(vectors,quality,logs))
-                # Save completed run artifacts once, before reruns or adjustment.
-                with st.spinner("Preparing baseline processing downloads"):
-                    st.session_state["g3_last_processing_report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,source_sig)
+                bar=st.progress(0.,text="Starting RTKLIB")
+                live=st.empty(); partial_rows=[]
+                def on_progress(f): bar.progress(min(1.,f),text=f"RTKLIB: {int(round(f*len(plans)))} of {len(plans)} baselines finished")
+                def on_partial(rows):
+                    partial_rows[:]=rows
+                    live.dataframe(pd.DataFrame(rows).reindex(columns=["ID","From","To","Result","Reason"]),hide_index=True,use_container_width=True)
+                vectors=quality=logs=None
+                try:
+                    with st.spinner(f"Running RTKLIB on {len(plans)} baseline(s). Do not change any input until this finishes."):
+                        vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,on_progress,atx if aliases else None,aliases,on_partial)
+                except Exception as e:
+                    st.error(f"Processing stopped: {type(e).__name__}: {e}")
+                    # Keep whatever finished so a report can still be produced.
+                    if partial_rows:
+                        quality=pd.DataFrame(partial_rows); vectors=pd.DataFrame(columns=COLS+["ID","Session"]); logs={"error.txt":str(e)}
+                if quality is not None:
+                    st.session_state["g3_processed"]=(source_sig,(vectors,quality,logs))
+                    # Save completed run artifacts once, before reruns or adjustment.
+                    with st.spinner("Preparing baseline processing downloads"):
+                        st.session_state["g3_last_processing_report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,source_sig)
+                live.empty(); bar.empty()
             if st.session_state.get("g3_processed",(None,))[0]==source_sig:
                 df,qc,logs=st.session_state["g3_processed"][1]
                 occupations=solver.copy()
