@@ -89,7 +89,7 @@ def adjust_3d_network(df_input, fixed_stations, conf_level=.95):
     if any(v.shape!=(3,) or not np.isfinite(v).all() or not 6e6<np.linalg.norm(v)<7e6 for v in fixed.values()):
         raise ValueError("Fixed controls must be valid Earth-centred XYZ metres")
     unknown=[s for s in names if s not in fixed]
-    if not unknown: raise ValueError("Leave at least one station unknown")
+    # All stations may be held fixed for a control-only residual check.
     # Shift origin to a control for numerical stability.
     origin=next(iter(fixed.values()))
     fixed_shift={s:v-origin for s,v in fixed.items()}
@@ -103,11 +103,14 @@ def adjust_3d_network(df_input, fixed_stations, conf_level=.95):
                 j=unknown.index(s); A[sl,3*j:3*j+3]=sign*np.eye(3)
         L[sl]=y; C=covariance(r); blocks.append(C)
         ch=np.linalg.cholesky(C); Aw[sl]=np.linalg.solve(ch,A[sl]); Lw[sl]=np.linalg.solve(ch,y)
-    U,s,Vt=np.linalg.svd(Aw,full_matrices=False)
-    tol=max(Aw.shape)*np.finfo(float).eps*s[0]
-    if len(s)<A.shape[1] or np.any(s<=tol):
-        raise ValueError("Network is rank deficient. Every connected component needs a fixed control.")
-    X=Vt.T@((U.T@Lw)/s); Q=(Vt.T/s**2)@Vt
+    if unknown:
+        U,s,Vt=np.linalg.svd(Aw,full_matrices=False)
+        tol=max(Aw.shape)*np.finfo(float).eps*s[0]
+        if len(s)<A.shape[1] or np.any(s<=tol):
+            raise ValueError("Network is rank deficient. Every connected component needs a fixed control.")
+        X=Vt.T@((U.T@Lw)/s); Q=(Vt.T/s**2)@Vt
+    else:
+        X=np.empty(0); Q=np.empty((0,0))
     v=A@X-L; vw=Aw@X-Lw; T=float(vw@vw); dof=len(L)-len(X)
     alpha=1-conf_level
     lo,hi=(chi2.ppf(alpha/2,dof),chi2.ppf(1-alpha/2,dof)) if dof>0 else (np.nan,np.nan)
