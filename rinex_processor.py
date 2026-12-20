@@ -1,6 +1,7 @@
 """RTKLIB relative static carrier-phase adapter; never falls back to SPP."""
 from pathlib import Path
 import gzip, io, os, shutil, subprocess, tempfile, re
+from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 from network_3d import COLS, covariance
@@ -15,6 +16,33 @@ def file_bytes(upload):
     if len(raw)>MAX_BYTES: raise ValueError("Decompressed file exceeds 150 MiB")
     return raw
 
+def _epoch(fields, two_digit=False):
+    try:
+        y,mo,d,h,mi=map(int,fields[:5]); sec=float(fields[5])
+        if two_digit: y += 1900 if y>=80 else 2000
+        return pd.Timestamp(datetime(y,mo,d,h,mi)+timedelta(seconds=sec))
+    except (ValueError,TypeError,IndexError,OverflowError): return None
+
+def _body_times(raw,version):
+    first=last=None; body=False
+    for line in io.BytesIO(raw):
+        if not body:
+            if line[60:].strip()==b"END OF HEADER": body=True
+            continue
+        if version>=3:
+            if not line.startswith(b">"): continue
+            fields=line[1:].split()
+            if len(fields)<8 or fields[6] not in (b"0",b"1"): continue
+        else:
+            if len(line)<32 or line[:1]!=b" " or line[28:29] not in (b"0",b"1"): continue
+            fields=line[:26].split()
+            if len(fields)!=6: continue
+        t=_epoch(fields,version<3)
+        if t is not None:
+            if first is None: first=t
+            last=t
+    return first,last
+
 def inspect_rinex(raw,name,expected):
     lines=raw[:1024*1024].decode("ascii",errors="replace").splitlines()
     if not lines or "RINEX VERSION / TYPE" not in lines[0]: raise ValueError(f"{name}: invalid RINEX header")
@@ -23,18 +51,30 @@ def inspect_rinex(raw,name,expected):
     if not 2<=version<4 or (typ!="O" if expected=="obs" else typ not in "NGHJLPC"):
         raise ValueError(f"{name}: expected RINEX 2/3 {expected}")
     result={"Filename":name,"Version":version,"Station":Path(name).stem[:4].upper(),"X":np.nan,"Y":np.nan,"Z":np.nan,
-            "East":0.,"North":0.,"Up":0.,"Antenna":"","Start":"","End":""}
+            "East":0.,"North":0.,"Up":np.nan,"Antenna":"","Antenna serial":"","Receiver":"","Start":"",
+            "_start":None,"_end":None,"_system":"GPS"}
     for line in lines[1:]:
         label=line[60:].strip()
-        if label=="END OF HEADER": return result
+        if label=="END OF HEADER":
+            if expected=="obs":
+                # Use actual observation epoch endpoints where available.
+                first,last=_body_times(raw,version)
+                result["_start"]=first if first is not None else result["_start"]
+                result["_end"]=last if last is not None else result["_end"]
+                result["Start"]=str(result["_start"]) if result["_start"] is not None else "Unknown"
+            return result
         if label=="MARKER NAME" and line[:60].strip(): result["Station"]=line[:60].strip()
         if label=="APPROX POSITION XYZ":
             result.update(zip(["X","Y","Z"],map(float,line[:60].split()[:3])))
         if label=="ANTENNA: DELTA H/E/N":
             result.update(zip(["Up","East","North"],map(float,line[:60].split()[:3])))
-        if label=="ANT # / TYPE": result["Antenna"]=line[20:40].strip()
-        if label=="TIME OF FIRST OBS": result["Start"]=line[:60].strip()
-        if label=="TIME OF LAST OBS": result["End"]=line[:60].strip()
+        if label=="ANT # / TYPE":
+            result["Antenna"]=line[20:40].strip(); result["Antenna serial"]=line[:20].strip()
+        if label=="REC # / TYPE / VERS": result["Receiver"]=line[20:40].strip()
+        if label=="TIME OF FIRST OBS":
+            result["_start"]=_epoch(line[:43].split())
+            result["_system"]=line[48:51].strip() or "GPS"
+        if label=="TIME OF LAST OBS": result["_end"]=_epoch(line[:43].split())
     raise ValueError(f"{name}: missing END OF HEADER; decompress Hatanaka files separately")
 
 def executable():
@@ -66,10 +106,10 @@ def parse_static_solution(text,base_xyz, min_ratio=3.,allow_float=False,min_sat=
     if len(candidates)!=1: raise ValueError("Expected one accepted static solution; verify RTKLIB out-solstatic=single.")
     return candidates[0]
 
-def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None):
+def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None,aliases=None):
     exe=executable()
     if not exe: raise RuntimeError("rnx2rtkp is not installed or not on PATH")
-    rows=[]; qc=[]; logs={}
+    rows=[]; qc=[]; logs={}; aliases=aliases or {}
     with tempfile.TemporaryDirectory(prefix="geoadjust_") as tmp:
         root=Path(tmp)
         obs=[]
@@ -84,13 +124,17 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
             base=stations.iloc[a]; rover=stations.iloc[b]
             tag=f"baseline_{idx+1:03d}"; out=root/(tag+".pos"); cfg=root/(tag+".conf")
             summary={"ID":tag,"From":base["Station"],"To":rover["Station"],
-                     "Base observation":base["Filename"],"Rover observation":rover["Filename"]}
+                     "Base observation":base["Filename"],"Rover observation":rover["Filename"],
+                     "Session":base.get("Session",""),"Base occupation":a+1,"Rover occupation":b+1,
+                     "Base antenna":base["Antenna"],"Rover antenna":rover["Antenna"],
+                     "Base calibration":base.get("Calibration",""),"Rover calibration":rover.get("Calibration",""),
+                     "Base ARP (m)":base.get("ARP (m)",np.nan),"Rover ARP (m)":rover.get("ARP (m)",np.nan)}
             try:
                 xyz=base[["X","Y","Z"]].to_numpy(float)
                 if not np.isfinite(xyz).all() or not 6e6<np.linalg.norm(xyz)<7e6: raise ValueError("Enter valid base marker ECEF coordinates")
                 opts={"pos1-posmode":"static","pos1-frequency":settings["frequency"],"pos1-soltype":2,
                       "pos1-elmask":settings["elevation"],"pos1-navsys":settings["navsys"],
-                      "pos1-sateph":"brdc","pos1-ionoopt":"brdc","pos1-tropopt":"saas",
+                      "pos1-sateph":"brdc","pos1-ionoopt":"brdc","pos1-tropopt":"saas","pos1-posopt2":"on",
                       "pos2-armode":"continuous","pos2-arthres":settings["ratio"],
                       "out-solformat":"xyz","out-timesys":"gpst","out-timeform":"hms","out-solstatic":"single",
                       "out-outhead":"on","out-outopt":"on","out-fieldsep":"",
@@ -100,7 +144,7 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
                         val=float(station[col])
                         if not np.isfinite(val): raise ValueError("Invalid antenna offset")
                         opts[f"ant{j}-antdel{axis}"]=val
-                    if atx: opts[f"ant{j}-anttype"]=str(station["Antenna"]).replace("\n","").replace("\r","")
+                    opts[f"ant{j}-anttype"]=aliases.get(b if j==1 else a,"GEOUNCAL")
                 if atx: opts["file-rcvantfile"]=str(root/"calibration.atx")
                 cfg.write_text("\n".join(f"{k} ={v}" for k,v in opts.items())+"\n",encoding="ascii")
                 cmd=[exe,"-k",str(cfg),"-p","3","-f",str(settings["freq_num"]),"-m",str(settings["elevation"]),
@@ -111,10 +155,10 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
                 if out.exists(): logs[tag+".pos"]=out.read_text(errors="replace")
                 if proc.returncode!=0 or not out.exists(): raise ValueError(f"RTKLIB failed (exit {proc.returncode})")
                 r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
-                rows.append({"From":base["Station"],"To":rover["Station"],**r})
+                rows.append({"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":base.get("Session","")})
                 summary.update(quality,Result="Accepted")
             except (ValueError,OSError,subprocess.TimeoutExpired) as e:
                 summary.update(Result="Rejected",Reason=str(e))
             qc.append(summary)
             if progress: progress((idx+1)/len(pairs))
-    return pd.DataFrame(rows,columns=COLS),pd.DataFrame(qc),logs
+    return pd.DataFrame(rows,columns=COLS+["ID","Session"]),pd.DataFrame(qc),logs
