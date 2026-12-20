@@ -106,10 +106,89 @@ def parse_static_solution(text,base_xyz, min_ratio=3.,allow_float=False,min_sat=
     if len(candidates)!=1: raise ValueError("Expected one accepted static solution; verify RTKLIB out-solstatic=single.")
     return candidates[0]
 
-def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None,aliases=None):
+def _text(v):
+    return v.decode("utf-8",errors="replace") if isinstance(v,bytes) else str(v or "")
+
+def _run_one(idx,pair,stations,obs,nav,root,exe,settings,atx,aliases):
+    """Process one baseline. Never raises: every outcome is a QC row."""
+    tag=f"baseline_{idx+1:03d}"; out=root/(tag+".pos"); cfg=root/(tag+".conf")
+    logs={}; row=None
+    if isinstance(pair,dict):
+        a,b=pair["a"],pair["b"]; sid=pair["session"]; overlap=pair.get("overlap")
+        if a is None or b is None:
+            # Every requested pair appears in QC, even when no valid data exist.
+            return {"ID":tag,"From":pair["From"],"To":pair["To"],"Session":sid,
+                    "Result":"Not processed","Reason":pair.get("reason","No usable observation pair"),
+                    "Base occupation":np.nan,"Rover occupation":np.nan,"Input overlap (min)":np.nan},None,logs
+    else:
+        a,b=pair; sid=stations.iloc[a].get("Session",""); overlap=np.nan
+    base=stations.iloc[a]; rover=stations.iloc[b]
+    summary={"ID":tag,"From":base["Station"],"To":rover["Station"],
+             "Base observation":base["Filename"],"Rover observation":rover["Filename"],
+             "Session":sid,"Base occupation":a+1,"Rover occupation":b+1,"Input overlap (min)":overlap,
+             "Base antenna":base["Antenna"],"Rover antenna":rover["Antenna"],
+             "Base calibration":base.get("Calibration",""),"Rover calibration":rover.get("Calibration",""),
+             "Base ARP (m)":base.get("ARP (m)",np.nan),"Rover ARP (m)":rover.get("ARP (m)",np.nan)}
+    try:
+        xyz=base[["X","Y","Z"]].to_numpy(float)
+        if not np.isfinite(xyz).all() or not 6e6<np.linalg.norm(xyz)<7e6: raise ValueError("Enter valid base marker ECEF coordinates")
+        # Optional length guard: broadcast-ephemeris single-baseline processing
+        # cannot resolve very long vectors, and they dominate run time.
+        max_km=settings.get("max_km")
+        rxyz=rover[["X","Y","Z"]].to_numpy(float)
+        length_km=float(np.linalg.norm(rxyz-xyz)/1000) if np.isfinite(rxyz).all() else np.nan
+        summary["Approx. length (km)"]=length_km
+        if max_km and np.isfinite(length_km) and length_km>max_km:
+            summary.update(Result="Not processed",Reason=f"Baseline length {length_km:.1f} km exceeds the {max_km:g} km limit set in processing settings")
+            return summary,None,logs
+        opts={"pos1-posmode":"static","pos1-frequency":settings["frequency"],"pos1-soltype":2,
+              "pos1-elmask":settings["elevation"],"pos1-navsys":settings["navsys"],
+              "pos1-sateph":"brdc","pos1-ionoopt":"brdc","pos1-tropopt":"saas","pos1-posopt2":"on",
+              "pos2-armode":"continuous","pos2-arthres":settings["ratio"],
+              "out-solformat":"xyz","out-timesys":"gpst","out-timeform":"hms","out-solstatic":"single",
+              "out-outhead":"on","out-outopt":"on","out-fieldsep":"",
+              "ant2-postype":"xyz","ant2-pos1":xyz[0],"ant2-pos2":xyz[1],"ant2-pos3":xyz[2]}
+        for j,station in [(1,rover),(2,base)]:
+            for axis,col in [("e","East"),("n","North"),("u","Up")]:
+                val=float(station[col])
+                if not np.isfinite(val): raise ValueError("Invalid antenna offset")
+                opts[f"ant{j}-antdel{axis}"]=val
+            opts[f"ant{j}-anttype"]=aliases.get(b if j==1 else a,"GEOUNCAL")
+        if atx: opts["file-rcvantfile"]=str(root/"calibration.atx")
+        cfg.write_text("\n".join(f"{k} ={v}" for k,v in opts.items())+"\n",encoding="ascii")
+        logs[tag+".conf"]=cfg.read_text()
+        cmd=[exe,"-k",str(cfg),"-p","3","-f",str(settings["freq_num"]),"-m",str(settings["elevation"]),
+             "-v",str(settings["ratio"]),"-c","-e","-t","-r",*map(str,xyz)]
+        # Decimating the processing interval is the biggest speed-up for long static files.
+        if settings.get("interval",0)>0: cmd+=["-ti",str(int(settings["interval"]))]
+        cmd+=["-o",str(out),obs[b],obs[a],*nav]
+        proc=subprocess.run(cmd,cwd=root,capture_output=True,text=True,errors="replace",timeout=settings.get("timeout",120))
+        logs[tag+".log"]=proc.stdout+"\n"+proc.stderr
+        if out.exists(): logs[tag+".pos"]=out.read_text(errors="replace")
+        if proc.returncode!=0 or not out.exists(): raise ValueError(f"RTKLIB failed (exit {proc.returncode})")
+        r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
+        row={"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":sid}
+        summary.update(quality,Result="Accepted")
+    except subprocess.TimeoutExpired as e:
+        summary.update(Result="Rejected",Reason=f"RTKLIB exceeded {e.timeout:g} seconds for this baseline (very long vector or very long file; raise the timeout or processing interval)")
+        logs[tag+".log"]=_text(e.stdout)+"\n"+_text(e.stderr)+"\n"+summary["Reason"]
+        if out.exists(): logs[tag+".partial.pos"]=out.read_text(errors="replace")
+    except Exception as e:  # a worker must never take down the whole batch
+        summary.update(Result="Rejected",Reason=f"{type(e).__name__}: {e}")
+        logs.setdefault(tag+".log",str(e))
+    return summary,row,logs
+
+def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None,aliases=None,partial=None):
+    """Run all baselines (several rnx2rtkp processes in parallel).
+
+    progress(fraction) is called from the calling thread only.
+    partial(qc_rows) is optional and receives the QC rows finished so far.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     exe=executable()
     if not exe: raise RuntimeError("rnx2rtkp is not installed or not on PATH")
-    rows=[]; qc=[]; logs={}; aliases=aliases or {}
+    aliases=aliases or {}
+    results={}
     with tempfile.TemporaryDirectory(prefix="geoadjust_") as tmp:
         root=Path(tmp)
         obs=[]
@@ -120,63 +199,22 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
             p=root/f"nav{i}.nav"; p.write_bytes(raw); nav.append(str(p))
         if atx:
             p=root/"calibration.atx"; p.write_bytes(atx)
-        for idx,pair in enumerate(pairs):
-            tag=f"baseline_{idx+1:03d}"; out=root/(tag+".pos"); cfg=root/(tag+".conf")
-            if isinstance(pair,dict):
-                a,b=pair["a"],pair["b"]; sid=pair["session"]; overlap=pair.get("overlap")
-                if a is None or b is None:
-                    # Every requested pair appears in QC, even when no valid data exist.
-                    qc.append({"ID":tag,"From":pair["From"],"To":pair["To"],"Session":sid,
-                               "Result":"Not processed","Reason":pair.get("reason","No usable observation pair"),
-                               "Base occupation":np.nan,"Rover occupation":np.nan,"Input overlap (min)":np.nan})
-                    if progress: progress((idx+1)/len(pairs))
-                    continue
-            else:
-                a,b=pair; sid=stations.iloc[a].get("Session",""); overlap=np.nan
-            base=stations.iloc[a]; rover=stations.iloc[b]
-            summary={"ID":tag,"From":base["Station"],"To":rover["Station"],
-                     "Base observation":base["Filename"],"Rover observation":rover["Filename"],
-                     "Session":sid,"Base occupation":a+1,"Rover occupation":b+1,"Input overlap (min)":overlap,
-                     "Base antenna":base["Antenna"],"Rover antenna":rover["Antenna"],
-                     "Base calibration":base.get("Calibration",""),"Rover calibration":rover.get("Calibration",""),
-                     "Base ARP (m)":base.get("ARP (m)",np.nan),"Rover ARP (m)":rover.get("ARP (m)",np.nan)}
-            try:
-                xyz=base[["X","Y","Z"]].to_numpy(float)
-                if not np.isfinite(xyz).all() or not 6e6<np.linalg.norm(xyz)<7e6: raise ValueError("Enter valid base marker ECEF coordinates")
-                opts={"pos1-posmode":"static","pos1-frequency":settings["frequency"],"pos1-soltype":2,
-                      "pos1-elmask":settings["elevation"],"pos1-navsys":settings["navsys"],
-                      "pos1-sateph":"brdc","pos1-ionoopt":"brdc","pos1-tropopt":"saas","pos1-posopt2":"on",
-                      "pos2-armode":"continuous","pos2-arthres":settings["ratio"],
-                      "out-solformat":"xyz","out-timesys":"gpst","out-timeform":"hms","out-solstatic":"single",
-                      "out-outhead":"on","out-outopt":"on","out-fieldsep":"",
-                      "ant2-postype":"xyz","ant2-pos1":xyz[0],"ant2-pos2":xyz[1],"ant2-pos3":xyz[2]}
-                for j,station in [(1,rover),(2,base)]:
-                    for axis,col in [("e","East"),("n","North"),("u","Up")]:
-                        val=float(station[col])
-                        if not np.isfinite(val): raise ValueError("Invalid antenna offset")
-                        opts[f"ant{j}-antdel{axis}"]=val
-                    opts[f"ant{j}-anttype"]=aliases.get(b if j==1 else a,"GEOUNCAL")
-                if atx: opts["file-rcvantfile"]=str(root/"calibration.atx")
-                cfg.write_text("\n".join(f"{k} ={v}" for k,v in opts.items())+"\n",encoding="ascii")
-                cmd=[exe,"-k",str(cfg),"-p","3","-f",str(settings["freq_num"]),"-m",str(settings["elevation"]),
-                     "-v",str(settings["ratio"]),"-c","-e","-t","-r",*map(str,xyz),"-o",str(out),obs[b],obs[a],*nav]
-                logs[tag+".conf"]=cfg.read_text()
-                proc=subprocess.run(cmd,cwd=root,capture_output=True,text=True,errors="replace",timeout=180)
-                logs[tag+".log"]=proc.stdout+"\n"+proc.stderr
-                logs[tag+".conf"]=cfg.read_text()
-                if out.exists(): logs[tag+".pos"]=out.read_text(errors="replace")
-                if proc.returncode!=0 or not out.exists(): raise ValueError(f"RTKLIB failed (exit {proc.returncode})")
-                r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
-                rows.append({"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":sid})
-                summary.update(quality,Result="Accepted")
-            except subprocess.TimeoutExpired as e:
-                summary.update(Result="Rejected",Reason=f"RTKLIB exceeded {e.timeout} seconds for this baseline")
-                def as_text(v): return v.decode("utf-8",errors="replace") if isinstance(v,bytes) else str(v or "")
-                logs[tag+".log"]=as_text(e.stdout)+"\n"+as_text(e.stderr)+"\n"+summary["Reason"]
-                if out.exists(): logs[tag+".partial.pos"]=out.read_text(errors="replace")
-            except (ValueError,OSError) as e:
-                summary.update(Result="Rejected",Reason=str(e))
-                logs.setdefault(tag+".log",str(e))
-            qc.append(summary)
-            if progress: progress((idx+1)/len(pairs))
+        workers=max(1,min(int(settings.get("workers",3)),len(pairs) or 1,os.cpu_count() or 1))
+        done=0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures={pool.submit(_run_one,idx,pair,stations,obs,nav,root,exe,settings,atx,aliases):idx for idx,pair in enumerate(pairs)}
+            for fut in as_completed(futures):
+                idx=futures[fut]
+                try: results[idx]=fut.result()
+                except Exception as e:
+                    results[idx]=({"ID":f"baseline_{idx+1:03d}","Result":"Rejected","Reason":f"{type(e).__name__}: {e}"},None,{})
+                done+=1
+                if progress: progress(done/len(pairs))
+                if partial: partial([results[k][0] for k in sorted(results)])
+    rows=[];qc=[];logs={}
+    for idx in sorted(results):
+        s,r,l=results[idx]
+        qc.append(s)
+        if r is not None: rows.append(r)
+        logs.update(l)
     return pd.DataFrame(rows,columns=COLS+["ID","Session"]),pd.DataFrame(qc),logs
