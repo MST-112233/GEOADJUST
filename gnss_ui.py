@@ -10,7 +10,7 @@ from gnss_sessions import (to_xyz,to_llh,baseline_catalog,resolve_baselines,UNAV
 from gnss_antenna import (METHODS,HEADER_METHOD,MOUNT_METHOD,PHASE_METHOD,SPECIAL_METHODS,GEOMETRY_COLUMNS,OPTIONAL_COLUMNS,load_catalog,download_catalog,
                           parse_atx,select_model,geometry_for,read_geometry,identify_uploaded_atx,reduce_height,pair_antex)
 from gnss_reports import (excel_bytes,pdf_report,metadata_table,vector_summary,
-                          processing_sections,adjustment_sections)
+                          processing_sections,adjustment_sections,processing_artifacts)
 
 DEFAULT_AMBIGUITY_RATIO=3.0
 
@@ -120,30 +120,38 @@ def choose_model(row,models,key_prefix):
         if model is None and geometry is None: raise ValueError("Upload matching ATX or antenna geometry CSV")
     return name,model,geometry,special
 
-def processing_downloads(meta,baselines,qc,logs,stations):
-    summary=vector_summary(baselines,qc,stations)
-    sections=processing_sections(baselines,qc,stations,summary)
-    st.subheader("4. Baseline processing & quality control")
-    a,b,c,d=st.columns(4)
-    a.metric("Requested",len(qc));b.metric("Accepted",len(baselines))
-    c.metric("Rejected",int((qc["Result"]=="Rejected").sum()));d.metric("Not processed",int((qc["Result"]=="Not processed").sum()))
-    if not summary.empty: st.dataframe(summary,hide_index=True,use_container_width=True)
-    st.dataframe(qc.reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Reason"]),hide_index=True,use_container_width=True)
-    notes=NOTES[:1]+["Baseline pairs are processed independently; shared occupation data may be correlated. No adjustment is performed in baseline-only mode.","H SD = sqrt(sigma_E² + sigma_N²), V SD = sigma_U, both from reported baseline covariance rotated at the base marker. No confidence multiplier applied.",
-            "Baseline azimuth, ellipsoid distance and height difference use the input base coordinate plus the processed vector; not adjusted coordinates. RMS, PDOP and tracking plots are not available in the single-static XYZ solution and are not fabricated.",
-            "Manual antenna geometry uses a nominal scalar phase-centre correction without PCV. See occupation calibration status. ANTEX correction support depends on the RTKLIB build and signal mapping."]
-    xlsx={"Project":metadata_table(meta),"Summary":summary,"Processing QC":qc,"Vectors":baselines,
-          "Occupations":stations.drop(columns=["X","Y","Z"],errors="ignore")}
-    z=io.BytesIO()
-    with zipfile.ZipFile(z,"w",zipfile.ZIP_DEFLATED) as archive:
-        for name,content in logs.items(): archive.writestr(name,content)
-    a,b,c=st.columns(3)
-    a.download_button("Download processing PDF",pdf_report("GNSS baseline processing report",meta,sections,notes),"GEOADJUST_baseline_processing.pdf",mime="application/pdf",key="g3_processing_pdf")
-    b.download_button("Download processing Excel",excel_bytes(xlsx),"GEOADJUST_baseline_processing.xlsx",key="g3_processing_excel")
-    c.download_button("Download solver logs",z.getvalue(),"GNSS_processing_logs.zip",key="g3_logs")
+def processing_downloads(report,last=False):
+    """Render download buttons before detailed tables. Data are a saved run,
+    not reconstructed from potentially changed form inputs."""
+    st.subheader("Baseline processing report downloads")
+    meta=report["meta"];counts=report["counts"];files=report["files"]
+    st.caption(f"{meta.get('Project','GNSS project')} | {meta.get('Completed (UTC)','')} | {meta.get('Workflow','Baseline processing')}")
+    if last:
+        st.info("Last completed processing run. This report may not match the current form inputs.")
+    else:
+        st.success("Baseline processing finished. Your report is ready to download.")
+    columns=st.columns(4)
+    for col,(label,value) in zip(columns,counts.items()): col.metric(label,value)
+    # Each format is available independently; an error in one never hides others.
+    items=[("pdf","Download processing PDF","GEOADJUST_baseline_processing.pdf","application/pdf"),
+           ("excel","Download processing Excel","GEOADJUST_baseline_processing.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+           ("qc_csv","Download processing QC CSV","GNSS_processing_QC.csv","text/csv"),
+           ("vectors_csv","Download baseline vectors CSV","GNSS_baseline_vectors.csv","text/csv"),
+           ("logs","Download solver logs","GNSS_processing_logs.zip","application/zip")]
+    for n in range(0,len(items),2):
+        cols=st.columns(2)
+        for col,(key,label,name,mime) in zip(cols,items[n:n+2]):
+            if key in files:
+                col.download_button(label,files[key],name,mime=mime,key="g3_report_download_"+key)
+    if report["errors"]:
+        st.warning("One or more detailed report features could not be generated. Available downloads above still contain the completed results.")
+        with st.expander("Report generation diagnostics"):
+            for part,msg in report["errors"].items(): st.text(f"{part}: {msg}")
+    if not report["summary"].empty:
+        st.dataframe(report["summary"],hide_index=True,use_container_width=True)
+    st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Reason"]),hide_index=True,use_container_width=True)
 
-def render_gnss(observer=""):
-    st.header("3D GNSS Network")
+def _render_gnss_workflow(observer="",report_context=None):
     a,b,c=st.columns(3)
     project=a.text_input("Project name","3D GNSS Control Network",key="g3_project")
     date=b.date_input("Survey date",key="g3_date")
@@ -327,11 +335,19 @@ def render_gnss(observer=""):
                 with st.spinner("Running RTKLIB relative static processing"):
                     vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,bar.progress,atx if aliases else None,aliases)
                 st.session_state["g3_processed"]=(source_sig,(vectors,quality,logs))
+                # Save completed run artifacts once, before reruns or adjustment.
+                with st.spinner("Preparing baseline processing downloads"):
+                    st.session_state["g3_last_processing_report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,source_sig)
             if st.session_state.get("g3_processed",(None,))[0]==source_sig:
                 df,qc,logs=st.session_state["g3_processed"][1]
                 occupations=solver.copy()
-                processing_downloads(proc_meta,df,qc,logs,solver)
-                if df.empty: st.warning("No baseline accepted. Review the processing report and logs.")
+                report=st.session_state.get("g3_last_processing_report")
+                if not report or report.get("signature")!=source_sig:
+                    report=processing_artifacts(proc_meta,df,qc,logs,solver,source_sig)
+                    st.session_state["g3_last_processing_report"]=report
+                report_context["shown"]=True
+                processing_downloads(report)
+                if df.empty: st.warning("No baseline accepted. The processing report contains rejection reasons.")
                 if single or df.empty: return
             elif "g3_processed" in st.session_state: st.info("Inputs changed; process again for current results.")
         except Exception as e:
@@ -392,3 +408,18 @@ def render_gnss(observer=""):
     a.download_button("Download adjustment PDF",pdf_report("3D network adjustment report",meta,sections,NOTES),"GEOADJUST_adjustment.pdf",mime="application/pdf",key="g3_pdf")
     b.download_button("Download adjustment Excel",excel_bytes(tables),"GEOADJUST_adjustment.xlsx",key="g3_xlsx")
     c.download_button("Download coordinate CSV",r["stations"].to_csv(index=False),"GNSS_adjusted_coordinates.csv",key="g3_coordcsv")
+
+
+def render_gnss(observer=""):
+    """Keep the most recent completed processing export accessible even when
+    input widgets change, uploads are cleared or a different mode is selected."""
+    st.header("3D GNSS Network")
+    previous_report_slot=st.empty()
+    context={"shown":False}
+    try:
+        _render_gnss_workflow(observer,context)
+    finally:
+        report=st.session_state.get("g3_last_processing_report")
+        if report and not context["shown"]:
+            with previous_report_slot.container():
+                processing_downloads(report,last=True)
