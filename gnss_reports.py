@@ -1,10 +1,24 @@
 """Compact, original GEOADJUST reports. No proprietary layout reproduction."""
-import io
+import io, re, zipfile
+from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import pandas as pd
 import numpy as np
 from network_3d import covariance, COLS
 from gnss_sessions import to_llh
+
+def safe_cell(value):
+    """Prevent spreadsheet formula injection and strip illegal XML control characters."""
+    if not isinstance(value,str): return value
+    x=re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]"," ",value)
+    if x.lstrip().startswith(("=","+","-","@")): x="'"+x
+    return x
+
+def csv_bytes(df):
+    safe=df.copy()
+    for col in safe.select_dtypes(include=["object","string"]).columns:
+        safe[col]=safe[col].map(safe_cell)
+    return safe.to_csv(index=False).encode("utf-8-sig")
 
 def excel_bytes(tables):
     buf=io.BytesIO()
@@ -12,7 +26,7 @@ def excel_bytes(tables):
         for name,df in tables.items():
             safe=df.copy()
             for col in safe.select_dtypes(include=["object","string"]).columns:
-                safe[col]=safe[col].map(lambda x: "'"+x if isinstance(x,str) and x.startswith(("=","+","-","@")) else x)
+                safe[col]=safe[col].map(safe_cell)
             safe.to_excel(w,sheet_name=name[:31],index=name=="Coordinate covariance")
             ws=w.sheets[name[:31]]; ws.freeze_panes="A2"; ws.auto_filter.ref=ws.dimensions
             from openpyxl.utils import get_column_letter
@@ -61,7 +75,9 @@ def pdf_report(title,meta,sections,notes=()):
             if "Latitude" in col or "Longitude" in col: return f"{x:.9f}"
             if "Var_" in col or "Cov_" in col: return f"{x:.6e}"
             return f"{x:.4f}" if abs(x)<1e7 else f"{x:.6g}"
-        return str(x)
+        # Avoid a single unbounded solver diagnostic making the entire PDF fail.
+        val=re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]"," ",str(x))
+        return val if len(val)<=320 else val[:292]+" ... [see QC CSV / logs]"
     def add_table(name,df):
         if df is None or df.empty: return
         story.append(Paragraph(escape(name),heading))
@@ -81,7 +97,7 @@ def pdf_report(title,meta,sections,notes=()):
             if need:
                 total_other=doc.width-widths[j]
                 widths=[w*(1-need/total_other) if i!=j else w+need for i,w in enumerate(widths)]
-        t=LongTable(data,repeatRows=1,colWidths=widths)
+        t=LongTable(data,repeatRows=1,colWidths=widths,splitInRow=1)
         t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#185A70")),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#EEF5F7")]),("VALIGN",(0,0),(-1,-1),"TOP"),("TOPPADDING",(0,0),(-1,-1),4),("BOTTOMPADDING",(0,0),(-1,-1),4),("LINEBELOW",(0,0),(-1,0),.6,colors.HexColor("#185A70"))]))
         story.append(t)
     pairs=list(meta.items())
@@ -129,3 +145,57 @@ def adjustment_sections(result,active,controls):
         ("Coordinate precision and confidence ellipse (mm)",stations[["Station","sE (mm)","sN (mm)","sU (mm)","Ellipse major (mm)","Ellipse minor (mm)","Ellipse azimuth (deg)"]]),
         ("Observed vector corrections",residuals.reindex(columns=[c for c in ["ID","Session","From","To","Length (m)","vX (mm)","vY (mm)","vZ (mm)","Standardized vX","Standardized vY","Standardized vZ"] if c in residuals])),
         ("Loop closures",result["loops"])]
+
+
+def processing_artifacts(meta,baselines,qc,logs,stations,signature=""):
+    """Build a completed-run snapshot. Each exporter is isolated: PDF failure
+    cannot suppress Excel, QC CSV, baseline CSV, or the raw solver files."""
+    meta=dict(meta)
+    meta["Completed (UTC)"]=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    qc=qc.copy(); baselines=baselines.copy(); stations=stations.copy()
+    files={};errors={}
+    mandatory_cols=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Reason"]
+    for c in mandatory_cols:
+        if c not in qc: qc[c]=pd.Series(index=qc.index,dtype=object)
+    result=qc["Result"]
+    counts={"Requested":len(qc),"Accepted":int((result=="Accepted").sum()),"Rejected":int((result=="Rejected").sum()),
+            "Not processed":int((result=="Not processed").sum())}
+    def export(name,fn):
+        try: files[name]=fn()
+        except Exception as e: errors[name]=f"{type(e).__name__}: {str(e)[:500]}"
+    export("qc_csv",lambda:csv_bytes(qc))
+    export("vectors_csv",lambda:csv_bytes(baselines))
+    def log_bytes():
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as arc:
+            for name,content in logs.items(): arc.writestr(name,content)
+            arc.writestr("processing_qc.csv",files.get("qc_csv",b""))
+            arc.writestr("baseline_vectors.csv",files.get("vectors_csv",b""))
+        return buf.getvalue()
+    export("logs",log_bytes)
+    try: summary=vector_summary(baselines,qc,stations)
+    except Exception as e:
+        summary=pd.DataFrame()
+        errors["summary"]=f"{type(e).__name__}: {str(e)[:500]}"
+    tables={"Project":metadata_table(meta),"Summary":summary,"Processing QC":qc,"Vectors":baselines,
+            "Occupations":stations.drop(columns=["X","Y","Z"],errors="ignore")}
+    export("excel",lambda:excel_bytes(tables))
+    notes=["Coordinates are marker coordinates; WGS84 ellipsoid, no datum or epoch transformation.",
+           "Baseline pairs are processed individually. Shared occupation data may be correlated.",
+           "H SD and V SD are one-sigma formal standard deviations. Nominal antenna geometry does not provide PCV.",
+           "Long diagnostic messages may be shortened in the PDF. Full messages are available in the QC CSV and solver logs."]
+    if "summary" in errors: notes.append("Derived precision summary could not be generated; raw vectors and QC are retained.")
+    try:
+        sections=processing_sections(baselines,qc,stations,summary)
+        files["pdf"]=pdf_report("GNSS baseline processing report",meta,sections,notes)
+    except Exception as e:
+        errors["pdf_detail"]=f"{type(e).__name__}: {str(e)[:500]}"
+        # A compact, truthful fallback retains the key quality decisions.
+        try:
+            compact=[("Processing overview",pd.DataFrame([counts])),
+                     ("Quality decisions",qc.reindex(columns=["ID","Session","From","To","Result","Reason"])),
+                     ("Baseline vectors (m)",baselines.reindex(columns=["ID","From","To","dX","dY","dZ"]))]
+            files["pdf"]=pdf_report("GNSS baseline processing report - compact",meta,compact,
+                                    notes+["Detailed PDF layout failed. This compact report contains the actual results; download the full Excel/QC CSV for all details."])
+        except Exception as e2: errors["pdf"]=f"{type(e2).__name__}: {str(e2)[:500]}"
+    return {"signature":signature,"meta":meta,"counts":counts,"summary":summary,"qc":qc,"files":files,"errors":errors}
