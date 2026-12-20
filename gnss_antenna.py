@@ -13,9 +13,14 @@ GEOMETRY = {
     "LUKA": (.13,.082,0), "TS20": (.13,.0648,0),
     "K1": (.13,.082,0), "TS30": (.13,.0811,0),
 }
-METHODS = ["RINEX header (ARP)", "Vertical to ARP / mounting base",
-           "Vertical to bottom measuring point", "Vertical to phase centre (nominal/G01)",
-           "Slant to bottom measuring point"]
+HEADER_METHOD="RINEX header (ARP)"
+PHASE_METHOD="Antenna Phase Center"
+MOUNT_METHOD="Bottom of antenna mount"
+SPECIAL_METHODS=["Bottom of V10","Lever of V10 extension","Bottom of notch"]
+METHODS=[HEADER_METHOD,PHASE_METHOD,"Bottom of V10","Lever of V10 extension",MOUNT_METHOD,"Bottom of notch"]
+# Optional model-specific corrections, defined in metres. Offset = ARP minus
+# measuring point; radius=0 means vertical, nonzero means slant.
+OPTIONAL_COLUMNS=[x+" "+suffix for x in SPECIAL_METHODS for suffix in ("offset","radius")]
 
 def key(value):
     return " ".join(str(value or "").strip().upper().split())
@@ -81,51 +86,79 @@ def load_catalog():
     if configured: raise ValueError("GEOADJUST_ANTEX is configured but the file is missing")
     return [],"No local ANTEX catalog installed"
 
-def parse_geometry(raw, name):
+def read_geometry(raw,name):
+    """Read the selected geometry row and optional verified measurement-point offsets."""
     d=pd.read_csv(io.BytesIO(raw),dtype={"Antenna":str})
     if not set(GEOMETRY_COLUMNS)<=set(d.columns): raise ValueError("CSV columns: "+", ".join(GEOMETRY_COLUMNS))
     if d.empty: raise ValueError("Empty antenna CSV")
+    if not key(name):
+        # If the RINEX has no antenna name, a single named row can identify it.
+        if len(d)!=1 or pd.isna(d.iloc[0]["Antenna"]) or not key(d.iloc[0]["Antenna"]):
+            raise ValueError("Enter the antenna type or upload a single named CSV row")
+        name=str(d.iloc[0]["Antenna"])
     rows=d[d["Antenna"].map(key)==key(name)]
-    if rows.empty:
-        # A single row must still have the correct explicitly chosen antenna name.
-        raise ValueError("CSV antenna name does not match the selected antenna type")
+    if rows.empty: raise ValueError("CSV antenna name does not match the selected antenna type")
     if len(rows)!=1: raise ValueError("CSV must contain exactly one matching antenna")
-    v=tuple(float(rows.iloc[0][k]) for k in GEOMETRY_COLUMNS[1:])
+    row=rows.iloc[0]
+    v=tuple(float(row[k]) for k in GEOMETRY_COLUMNS[1:])
     if not np.isfinite(v).all() or v[0]<0 or v[0]>2 or any(abs(x)>2 for x in v[1:]):
         raise ValueError("Invalid geometry (metres): radius 0–2 m, signed offsets within ±2 m")
-    return v
+    special={}
+    for method in SPECIAL_METHODS:
+        offset=row.get(method+" offset",np.nan)
+        radius=row.get(method+" radius",np.nan)
+        if pd.isna(offset) and pd.isna(radius): continue
+        if pd.isna(offset) or pd.isna(radius):
+            raise ValueError(f"{method}: supply both verified offset and radius (0 for vertical)")
+        offset,radius=float(offset),float(radius)
+        if not np.isfinite([offset,radius]).all() or abs(offset)>5 or not 0<=radius<=2:
+            raise ValueError(f"{method}: invalid geometry (metres)")
+        special[method]=(offset,radius)
+    return str(row["Antenna"]),v,special
+
+def parse_geometry(raw,name):
+    return read_geometry(raw,name)[1]
 
 def geometry_for(name):
     k=key(name)
     return GEOMETRY.get(k) or (GEOMETRY.get(k[:-5]) if k.endswith(" NONE") else None)
 
-def reduce_height(method, measured, header, model=None, geometry=None, uncalibrated=False):
-    """Return (ARP or effective input Up, ARP height, mode).
-    Manual scalar PCO is added to solver delta ONLY when no ANTEX is applied.
-    This is a nominal, frequency-independent approximation, not full PCV.
-    Bottom height is signed ARP-minus-measuring-point vertical offset.
+def identify_uploaded_atx(models,name,serial=""):
+    model=select_model(models,name,serial)
+    if not model and not key(name):
+        eligible=[m for m in models if not m.serial or key(m.serial)==key(serial)]
+        if len(eligible)==1: model=eligible[0]
+    if not model: raise ValueError("ATX must match the antenna type/radome and serial. If missing, edit the antenna type or upload a single matching calibration.")
+    return model
+
+def reduce_height(method, measured, header, model=None, geometry=None, uncalibrated=False, special=None):
+    """Return (solver Up, mark-to-ARP, calibration mode), all in metres.
+
+    RINEX H is already mark-to-ARP. Bottom of the mount is the ARP only when
+    the manufacturer's mounting surface is the ARP. CSV Bottom height is a
+    signed ARP-minus-mount offset. ANTEX does not describe V10 or notch geometry.
     """
-    h=float(header if method==METHODS[0] else measured)
-    if not math.isfinite(h) or h<0 or h>100: raise ValueError("Verify antenna height (0–100 m)")
+    special=special or {}
+    h=float(header if method==HEADER_METHOD else measured)
+    if not math.isfinite(h) or h<0 or h>100: raise ValueError("Enter a valid antenna height (0–100 m)")
     pco=(model.pco.get("G01",(None,None,None))[2] if model else (geometry[1] if geometry else None))
-    if method in METHODS[:2]: arp=h
-    elif method==METHODS[2]:
-        if geometry is None: raise ValueError("Bottom measuring-point method requires antenna geometry")
-        arp=h+geometry[2]
-    elif method==METHODS[3]:
-        if pco is None: raise ValueError("Phase-centre method requires G01 PCO or manual geometry")
+    if method==HEADER_METHOD: arp=h
+    elif method==MOUNT_METHOD: arp=h+(geometry[2] if geometry is not None else 0.)
+    elif method==PHASE_METHOD:
+        if pco is None: raise ValueError("Phase-center method requires GPS G01 PCO or nominal antenna geometry")
         arp=h-pco
-    elif method==METHODS[4]:
-        if geometry is None: raise ValueError("Slant method requires antenna radius and bottom offset")
-        radius=geometry[0]
-        if h<radius: raise ValueError("Slant height must be at least the radius")
-        arp=math.sqrt(h*h-radius*radius)+geometry[2]
+    elif method in SPECIAL_METHODS:
+        if method not in special:
+            raise ValueError(f"{method}: upload manufacturer-verified method offset and radius in the geometry CSV")
+        offset,radius=special[method]
+        if h<radius: raise ValueError("Slant height must be at least the measuring-point radius")
+        arp=math.sqrt(h*h-radius*radius)+offset
     else: raise ValueError("Unknown measurement method")
     if arp<0 or arp>100: raise ValueError("Invalid reduced ARP height")
     if model: return arp,arp,"Absolute ANTEX"
     if geometry is not None: return arp+geometry[1],arp,"Nominal scalar PCO only (no PCV)"
     if uncalibrated: return arp,arp,"Uncalibrated (ARP only)"
-    raise ValueError("Unknown antenna: provide matching ATX or geometry CSV, or explicitly acknowledge uncalibrated processing")
+    raise ValueError("Unknown antenna: upload a matching ATX or antenna geometry CSV")
 
 def pair_antex(models):
     """Create per-occupation unique solver names to prevent collisions between ATX files."""
