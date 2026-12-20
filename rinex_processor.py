@@ -120,12 +120,23 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
             p=root/f"nav{i}.nav"; p.write_bytes(raw); nav.append(str(p))
         if atx:
             p=root/"calibration.atx"; p.write_bytes(atx)
-        for idx,(a,b) in enumerate(pairs):
-            base=stations.iloc[a]; rover=stations.iloc[b]
+        for idx,pair in enumerate(pairs):
             tag=f"baseline_{idx+1:03d}"; out=root/(tag+".pos"); cfg=root/(tag+".conf")
+            if isinstance(pair,dict):
+                a,b=pair["a"],pair["b"]; sid=pair["session"]; overlap=pair.get("overlap")
+                if a is None or b is None:
+                    # Every requested pair appears in QC, even when no valid data exist.
+                    qc.append({"ID":tag,"From":pair["From"],"To":pair["To"],"Session":sid,
+                               "Result":"Not processed","Reason":pair.get("reason","No usable observation pair"),
+                               "Base occupation":np.nan,"Rover occupation":np.nan,"Input overlap (min)":np.nan})
+                    if progress: progress((idx+1)/len(pairs))
+                    continue
+            else:
+                a,b=pair; sid=stations.iloc[a].get("Session",""); overlap=np.nan
+            base=stations.iloc[a]; rover=stations.iloc[b]
             summary={"ID":tag,"From":base["Station"],"To":rover["Station"],
                      "Base observation":base["Filename"],"Rover observation":rover["Filename"],
-                     "Session":base.get("Session",""),"Base occupation":a+1,"Rover occupation":b+1,
+                     "Session":sid,"Base occupation":a+1,"Rover occupation":b+1,"Input overlap (min)":overlap,
                      "Base antenna":base["Antenna"],"Rover antenna":rover["Antenna"],
                      "Base calibration":base.get("Calibration",""),"Rover calibration":rover.get("Calibration",""),
                      "Base ARP (m)":base.get("ARP (m)",np.nan),"Rover ARP (m)":rover.get("ARP (m)",np.nan)}
@@ -155,7 +166,7 @@ def process_pairs(obs_raw,nav_raw,stations,pairs,settings,progress=None,atx=None
                 if out.exists(): logs[tag+".pos"]=out.read_text(errors="replace")
                 if proc.returncode!=0 or not out.exists(): raise ValueError(f"RTKLIB failed (exit {proc.returncode})")
                 r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
-                rows.append({"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":base.get("Session","")})
+                rows.append({"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":sid})
                 summary.update(quality,Result="Accepted")
             except (ValueError,OSError,subprocess.TimeoutExpired) as e:
                 summary.update(Result="Rejected",Reason=str(e))
