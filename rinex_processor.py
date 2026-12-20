@@ -106,6 +106,26 @@ def parse_static_solution(text,base_xyz, min_ratio=3.,allow_float=False,min_sat=
     if len(candidates)!=1: raise ValueError("Expected one accepted static solution; verify RTKLIB out-solstatic=single.")
     return candidates[0]
 
+def auto_interval(overlap_min):
+    """Automatic processing interval (s) from the common observation span."""
+    try: m=float(overlap_min)
+    except (TypeError,ValueError): return 30
+    if not np.isfinite(m): return 30
+    return 5 if m<=30 else 15 if m<=120 else 30 if m<=720 else 60
+
+def phase_rms(path):
+    """RMS of carrier-phase residuals (m) from the RTKLIB solution-status file."""
+    try:
+        acc=n=0
+        for line in Path(path).read_text(errors="replace").splitlines():
+            if not line.startswith("$SAT"): continue
+            p=line.split(",")
+            if len(p)<10 or int(float(p[9]))!=1: continue
+            r=float(p[8])
+            if r!=0 and np.isfinite(r): acc+=r*r; n+=1
+        return float(np.sqrt(acc/n)) if n else np.nan
+    except (OSError,ValueError,IndexError): return np.nan
+
 def _text(v):
     return v.decode("utf-8",errors="replace") if isinstance(v,bytes) else str(v or "")
 
@@ -132,15 +152,9 @@ def _run_one(idx,pair,stations,obs,nav,root,exe,settings,atx,aliases):
     try:
         xyz=base[["X","Y","Z"]].to_numpy(float)
         if not np.isfinite(xyz).all() or not 6e6<np.linalg.norm(xyz)<7e6: raise ValueError("Enter valid base marker ECEF coordinates")
-        # Optional length guard: broadcast-ephemeris single-baseline processing
-        # cannot resolve very long vectors, and they dominate run time.
-        max_km=settings.get("max_km")
         rxyz=rover[["X","Y","Z"]].to_numpy(float)
         length_km=float(np.linalg.norm(rxyz-xyz)/1000) if np.isfinite(rxyz).all() else np.nan
         summary["Approx. length (km)"]=length_km
-        if max_km and np.isfinite(length_km) and length_km>max_km:
-            summary.update(Result="Not processed",Reason=f"Baseline length {length_km:.1f} km exceeds the {max_km:g} km limit set in processing settings")
-            return summary,None,logs
         opts={"pos1-posmode":"static","pos1-frequency":settings["frequency"],"pos1-soltype":2,
               "pos1-elmask":settings["elevation"],"pos1-navsys":settings["navsys"],
               "pos1-sateph":"brdc","pos1-ionoopt":"brdc","pos1-tropopt":"saas","pos1-posopt2":"on",
@@ -160,17 +174,19 @@ def _run_one(idx,pair,stations,obs,nav,root,exe,settings,atx,aliases):
         cmd=[exe,"-k",str(cfg),"-p","3","-f",str(settings["freq_num"]),"-m",str(settings["elevation"]),
              "-v",str(settings["ratio"]),"-c","-e","-t","-r",*map(str,xyz)]
         # Decimating the processing interval is the biggest speed-up for long static files.
-        if settings.get("interval",0)>0: cmd+=["-ti",str(int(settings["interval"]))]
-        cmd+=["-o",str(out),obs[b],obs[a],*nav]
-        proc=subprocess.run(cmd,cwd=root,capture_output=True,text=True,errors="replace",timeout=settings.get("timeout",120))
+        interval=auto_interval(overlap) if not settings.get("interval") else int(settings["interval"])
+        summary["Interval (s)"]=interval
+        cmd+=["-ti",str(interval),"-y","2","-o",str(out),obs[b],obs[a],*nav]
+        # No user time limit; a fixed safety cap only protects the server from a hung process.
+        proc=subprocess.run(cmd,cwd=root,capture_output=True,text=True,errors="replace",timeout=settings.get("timeout",7200))
         logs[tag+".log"]=proc.stdout+"\n"+proc.stderr
         if out.exists(): logs[tag+".pos"]=out.read_text(errors="replace")
         if proc.returncode!=0 or not out.exists(): raise ValueError(f"RTKLIB failed (exit {proc.returncode})")
         r,quality=parse_static_solution(logs[tag+".pos"],xyz,settings["ratio"],settings["float"],settings["min_sat"],settings["max_std"])
         row={"From":base["Station"],"To":rover["Station"],**r,"ID":tag,"Session":sid}
-        summary.update(quality,Result="Accepted")
+        summary.update(quality,Result="Accepted",**{"RMS (m)":phase_rms(root/(tag+".pos.stat"))})
     except subprocess.TimeoutExpired as e:
-        summary.update(Result="Rejected",Reason=f"RTKLIB exceeded {e.timeout:g} seconds for this baseline (very long vector or very long file; raise the timeout or processing interval)")
+        summary.update(Result="Rejected",Reason=f"RTKLIB exceeded the {e.timeout:g} s safety limit for this baseline (very long vector or file); use a larger interval")
         logs[tag+".log"]=_text(e.stdout)+"\n"+_text(e.stderr)+"\n"+summary["Reason"]
         if out.exists(): logs[tag+".partial.pos"]=out.read_text(errors="replace")
     except Exception as e:  # a worker must never take down the whole batch
