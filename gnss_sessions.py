@@ -29,7 +29,7 @@ def decimal_to_dms(value, axis):
     hemi=("S" if math.copysign(1,v)<0 else "N") if axis=="lat" else ("W" if math.copysign(1,v)<0 else "E")
     ticks=round(abs(v)*3600*100000)
     d,rest=divmod(ticks,3600*100000); m,sec=divmod(rest,60*100000)
-    return f"{d:03d} {m:02d} {sec/100000:08.5f} {hemi}"
+    return f"{d:d} {m:02d} {sec/100000:08.5f} {hemi}"
 
 def dms_to_decimal(value, axis):
     """Parse DDD MM SS, sign or N/S/E/W; also accept decimal degrees."""
@@ -83,8 +83,8 @@ def group_occupations(info):
             for n,g in enumerate(groups):
                 a,b,system=g
                 if a is not None and b is not None and t==system and max(a,s)<min(b,e):
-                    groups[n]=(max(a,s),min(b,e),t); out[i]=f"S{n+1:02}"; assigned=True; break
-        if not assigned: groups.append((s,e,t)); out[i]=f"S{len(groups):02}"
+                    groups[n]=(max(a,s),min(b,e),t); out[i]=str(n+1); assigned=True; break
+        if not assigned: groups.append((s,e,t)); out[i]=str(len(groups))
     return [out[i] for i in range(len(info))]
 
 def overlap_seconds(a,b):
@@ -103,7 +103,16 @@ class Forest:
         self.parent[y]=x; return True
 
 UNAVAILABLE="No common session"
-BASELINE_COLUMNS=["Use","From","To","Session","Available sessions","Baseline length (km)"]
+BASELINE_COLUMNS=["Use","From","To","Session","Baseline length (km)"]
+USER_SESSIONS=[str(i) for i in range(1,6)]
+
+def session_key(x):
+    return (0,int(x)) if str(x).isdigit() else (1,str(x))
+
+def session_options(options):
+    """Sessions 1-5 are always selectable; extra detected sessions are appended."""
+    found={sid for opts in options.values() for sid in opts}
+    return sorted(set(USER_SESSIONS)|found,key=session_key)
 
 def baseline_catalog(stations,info):
     """Exactly one row per unordered station pair, with real occupation choices.
@@ -132,9 +141,8 @@ def baseline_catalog(stations,info):
                 if old is None or (choice["overlap"],-i,-j)>(old["overlap"],-old["a"],-old["b"]):
                     alternatives[sid]=choice
         options[(a,b)]=alternatives
-        ordered=sorted(alternatives,key=lambda k:(-alternatives[k]["overlap"],k))
-        row={"Use":False,"From":a,"To":b,"Session":ordered[0] if ordered else UNAVAILABLE,
-             "Available sessions":", ".join(sorted(alternatives)) if ordered else "None","Baseline length (km)":np.nan}
+        ordered=sorted(alternatives,key=lambda k:(-alternatives[k]["overlap"],session_key(k)))
+        row={"Use":False,"From":a,"To":b,"Session":ordered[0] if ordered else UNAVAILABLE,"Baseline length (km)":np.nan}
         if ordered:
             chosen=alternatives[ordered[0]]
             try: row["Baseline length (km)"]=np.linalg.norm(to_xyz(*stations.iloc[chosen["a"]][["Latitude","Longitude","Height"]])-to_xyz(*stations.iloc[chosen["b"]][["Latitude","Longitude","Height"]]))/1000
@@ -148,7 +156,7 @@ def baseline_catalog(stations,info):
     # Prefer shorter vectors, then a real alternate session if the first closes a cycle.
     for i,row in df.sort_values(["Baseline length (km)","From","To"],na_position="last").iterrows():
         opts=options[(row["From"],row["To"])]
-        for sid in sorted(opts,key=lambda k:(-opts[k]["overlap"],k)):
+        for sid in sorted(opts,key=lambda k:(-opts[k]["overlap"],session_key(k))):
             if forests.setdefault(sid,Forest()).add(row["From"],row["To"]):
                 df.at[i,"Use"]=True;df.at[i,"Session"]=sid;break
     return df,options
@@ -172,7 +180,7 @@ def resolve_baselines(selected,options,single=False):
                 continue
             raise ValueError(f"{a} – {b}: no overlapping observation session; untick this baseline.")
         if sid not in alt:
-            raise ValueError(f"{a} – {b}: choose a valid session ({', '.join(sorted(alt))}).")
+            raise ValueError(f"{a} – {b}: session {sid} has no overlapping observations for this pair. Available session(s): {', '.join(sorted(alt,key=session_key))}.")
         if not single and not forests.setdefault(sid,Forest()).add(a,b):
             raise ValueError(f"Session {sid} contains a closed loop ({a} – {b}). Untick a baseline or choose another available session.")
         plan.append(dict(alt[sid]))
