@@ -123,23 +123,66 @@ H95=float(np.sqrt(5.991464547107979))   # 2-D 95 % factor
 V95=1.959964                            # 1-D 95 % factor
 DEFAULT_CRITERIA={"h_flag":(0.05,1.0),"h_fail":(0.10,1.0),"v_flag":(0.10,1.0),"v_fail":(0.20,1.0)}
 
-def strategies(length_km,nfreq):
+# --- Replace strategies() in rinex_processor.py ---
+def strategies(length_km, nfreq, ratio=3.0):
     """Ordered RTKLIB option sets, chosen from the baseline length.
 
-    Short baselines keep most atmosphere common to both ends, so the broadcast
-    model is enough. Longer baselines need an estimated or eliminated ionosphere
-    and an estimated troposphere before ambiguities can be resolved."""
-    L=float(length_km) if np.isfinite(length_km) else 0.
-    std={"pos1-ionoopt":"brdc","pos1-tropopt":"saas"}
-    trop={"pos1-ionoopt":"brdc","pos1-tropopt":"est-ztd"}
-    hold={**trop,"pos2-armode":"fix-and-hold"}
-    free={"pos1-ionoopt":"dual-freq","pos1-tropopt":"est-ztd"}
-    stec={"pos1-ionoopt":"est-stec","pos1-tropopt":"est-ztd"}
-    if nfreq<2: return [("Standard",std),("Troposphere estimated",trop),("Fix-and-hold",hold)]
-    if L<=15: return [("Standard",std),("Troposphere estimated",trop),("Fix-and-hold",hold),("Ionosphere-free",free)]
-    if L<=100: return [("Ionosphere + troposphere estimated",stec),("Ionosphere-free",free),("Standard",std),("Fix-and-hold",hold)]
-    return [("Ionosphere-free",{**free,"pos1-posopt3":"on"}),("Ionosphere + troposphere estimated",{**stec,"pos1-posopt3":"on"})]
+    Long baselines (> 100 km) require solid Earth tides, phase windup,
+    estimated troposphere (with gradients), and fix-and-hold fallbacks
+    to resolve integer ambiguities consistently like TBC.
+    """
+    L = float(length_km) if np.isfinite(length_km) else 0.0
+    std = {"pos1-ionoopt": "brdc", "pos1-tropopt": "saas"}
+    trop = {"pos1-ionoopt": "brdc", "pos1-tropopt": "est-ztd"}
+    hold = {**trop, "pos2-armode": "fix-and-hold"}
+    free = {"pos1-ionoopt": "dual-freq", "pos1-tropopt": "est-ztd"}
+    free_grad = {
+        "pos1-ionoopt": "dual-freq",
+        "pos1-tropopt": "est-ztdgrad",
+        "pos2-armode": "fix-and-hold",
+    }
+    stec = {"pos1-ionoopt": "est-stec", "pos1-tropopt": "est-ztd"}
+    stec_hold = {
+        "pos1-ionoopt": "est-stec",
+        "pos1-tropopt": "est-ztdgrad",
+        "pos2-armode": "fix-and-hold",
+    }
+    long_phys = {
+        "pos1-tidecorr": "solid",
+        "pos1-posopt1": "on",   # satellite antenna PCV
+        "pos1-posopt2": "on",   # receiver antenna PCV
+        "pos1-posopt3": "on",   # phase windup
+        "pos1-posopt4": "on",   # reject eclipsing satellites
+    }
+    relaxed = {"pos2-arthres": max(1.5, min(float(ratio), 2.0))}
 
+    if nfreq < 2:
+        return [
+            ("Standard", std),
+            ("Troposphere estimated", trop),
+            ("Fix-and-hold", hold),
+        ]
+    if L <= 15:
+        return [
+            ("Standard", std),
+            ("Troposphere estimated", trop),
+            ("Fix-and-hold", hold),
+            ("Ionosphere-free", free),
+        ]
+    if L <= 100:
+        return [
+            ("Ionosphere + troposphere estimated", {**stec, **long_phys}),
+            ("Ionosphere-free", {**free, **long_phys}),
+            ("Ionosphere-free (fix-and-hold)", {**free_grad, **long_phys}),
+            ("Standard", std),
+        ]
+    # Long baselines (> 100 km, e.g., SAND - SIK1 / SAND - UPMS)
+    return [
+        ("Ionosphere-free + ZTD", {**free, **long_phys}),
+        ("Ionosphere-free + ZTDgrad (fix-and-hold)", {**free_grad, **long_phys}),
+        ("STEC + ZTDgrad (fix-and-hold)", {**stec_hold, **long_phys}),
+        ("Ionosphere-free + ZTDgrad (relaxed AR)", {**free_grad, **long_phys, **relaxed}),
+    ]
 def precision_check(base_xyz,row,crit):
     """Trimble-style acceptance: horizontal / vertical precision (95 %) against
     'constant + ppm of baseline length' Flag and Fail limits.
