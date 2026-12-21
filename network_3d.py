@@ -151,3 +151,35 @@ def adjust_3d_network(df_input, fixed_stations, conf_level=.95):
     qlabels=[f"{n}_{axis}" for n in unknown for axis in "XYZ"]
     return {"stations":pd.DataFrame(coords),"residuals":pd.DataFrame(residuals),
             "stats":stats,"loops":loop_closures(df),"coordinate_covariance":pd.DataFrame(Q,index=qlabels,columns=qlabels)}
+
+
+def relative_precision(result,df,conf=.95):
+    """Relative precision of every observed line from the adjusted covariance.
+
+    For each baseline the covariance of the ADJUSTED vector (to minus from) is
+    taken from the coordinate covariance, rotated to local E/N/U and scaled to
+    the chosen confidence: horizontal = 2-D ellipse semi-major axis, vertical =
+    1-D, 3D = 3-D ellipsoid semi-major axis. Ratio = length / horizontal error.
+    A priori values (not scaled by the variance factor); fixed stations have
+    zero covariance.
+    """
+    Q=result["coordinate_covariance"]; st=result["stations"].set_index("Station")
+    f2,f1,f3=chi2.ppf(conf,2),chi2.ppf(conf,1),chi2.ppf(conf,3)
+    def block(a,b):
+        ia=[f"{a}_{k}" for k in "XYZ"]; ib=[f"{b}_{k}" for k in "XYZ"]
+        if Q.empty or ia[0] not in Q.index or ib[0] not in Q.columns: return np.zeros((3,3))
+        return Q.loc[ia,ib].to_numpy(float)
+    rows=[]
+    for _,r in df.reset_index(drop=True).iterrows():
+        a,b=r["From"],r["To"]
+        C=block(b,b)+block(a,a)-block(a,b)-block(b,a)
+        pa=st.loc[a,["X (m)","Y (m)","Z (m)"]].to_numpy(float); pb=st.loc[b,["X (m)","Y (m)","Z (m)"]].to_numpy(float)
+        length=float(np.linalg.norm(pb-pa))
+        lat,lon=np.radians([st.loc[a,"Latitude (deg)"],st.loc[a,"Longitude (deg)"]])
+        R=np.array([[-np.sin(lon),np.cos(lon),0],[-np.sin(lat)*np.cos(lon),-np.sin(lat)*np.sin(lon),np.cos(lat)],
+                    [np.cos(lat)*np.cos(lon),np.cos(lat)*np.sin(lon),np.sin(lat)]])
+        E=R@C@R.T
+        h=np.sqrt(max(0,np.linalg.eigvalsh(E[:2,:2])[-1])*f2); v=np.sqrt(max(0,E[2,2])*f1); d3=np.sqrt(max(0,np.linalg.eigvalsh(E)[-1])*f3)
+        rows.append({"Observation":f"{a} --- {b}","Length (m)":length,f"Horiz. error {conf:.0%} (m)":h,f"Vert. error {conf:.0%} (m)":v,
+                     f"3D error {conf:.0%} (m)":d3,"Ratio (1 : N)":(f"1 : {length/h:,.0f}" if h>1e-9 else "exact")})
+    return pd.DataFrame(rows)
