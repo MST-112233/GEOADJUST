@@ -4,13 +4,13 @@ PDF design follows the GEOADJUST 1D Levelling Adjustment Report (portrait Letter
 blue title, project box, statistical summary grid, blue-header tables).
 CSV and PDF outputs are delivered together as a ZIP bundle.
 """
-import io, re, zipfile
+import csv, io, re, zipfile
 from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import numpy as np
 import pandas as pd
 from scipy.stats import chi2
-from network_3d import covariance, COLS
+from network_3d import covariance, COLS, relative_precision
 from gnss_sessions import to_llh, decimal_to_dms
 
 BLUE="#1E88E5"
@@ -33,6 +33,21 @@ def csv_bytes(df,index=False):
     return safe.to_csv(index=index).encode("utf-8-sig")
 
 def metadata_table(meta): return pd.DataFrame(list(meta.items()),columns=["Field","Value"])
+
+def merged_csv(sections):
+    """ONE CSV holding every result table: '# Section' line, header row, rows, blank line."""
+    buf=io.StringIO(); w=csv.writer(buf)
+    def cell(v):
+        if v is None or (not isinstance(v,str) and pd.isna(v)): return ""
+        if isinstance(v,(float,np.floating)): return repr(float(v))
+        return safe_cell(v) if isinstance(v,str) else v
+    for name,df in sections:
+        if df is None: continue
+        w.writerow([f"# {name}"])
+        w.writerow([safe_cell(str(c)) for c in df.columns])
+        for r in df.itertuples(index=False,name=None): w.writerow([cell(v) for v in r])
+        w.writerow([])
+    return buf.getvalue().encode("utf-8-sig")
 
 def _dms_columns(df):
     out=df.copy()
@@ -63,6 +78,7 @@ def vector_summary(baselines,qc,stations):
                      "Vert. precision (95%) (m)":V95*np.sqrt(max(0,C[2,2])),
                      "RMS (m)":rms,"Length (m)":float(np.linalg.norm(v)),
                      "Ratio":q["Ratio"],"Satellites":q["Satellites"],
+                     "Acceptance":q["Acceptance"] if "Acceptance" in q else "","Strategy":q["Strategy"] if "Strategy" in q else "",
                      "H SD (m)":np.sqrt(max(0,C[0,0]+C[1,1])),"V SD (m)":np.sqrt(max(0,C[2,2])),
                      "Azimuth (deg)":az%360,"Ellipsoid distance (m)":dist,"Delta h (m)":h2-h})
     return pd.DataFrame(rows)
@@ -167,14 +183,15 @@ def processing_content(baselines,qc,stations,summary):
     res=qc["Result"]
     acc=int((res=="Accepted").sum()); rej=int((res=="Rejected").sum()); npr=len(qc)-acc-rej
     qual=qc["Quality"]
+    flagged=int((qc["Acceptance"]=="Flag").sum()) if "Acceptance" in qc else 0
     stats=[("Baselines Requested",len(qc)),("Baselines Accepted",acc),("Baselines Rejected",rej),("Baselines Not Processed",npr),
-           ("Fixed Solutions",int((qual=="Fixed").sum())),("Float Solutions",int((qual=="Float").sum()))]
+           ("Fixed Solutions",int((qual=="Fixed").sum())),("Float Solutions",int((qual=="Float").sum())),("Flagged (precision)",flagged)]
     qc2=qc.copy(); qc2["Observation"]=qc2["From"].astype(str)+" --- "+qc2["To"].astype(str)
     st=stations.rename(columns={"Method":"Antenna method","Measured (m)":"Antenna height (m)","Up":"Solver Up (m)"})
     coords=_dms_columns(stations).reindex(columns=["Station","Filename","Latitude","Longitude","Height"]).rename(columns={"Height":"Ellipsoidal h (m)"})
     sections=[
-        ("Baseline Processing Results",summary.reindex(columns=["Observation","Solution type","Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)","Session","Ratio","Satellites"])),
-        ("Quality Decisions",qc2.reindex(columns=["ID","Session","Observation","Result","Quality","Ratio","Satellites","Interval (s)","Epoch GPST","Reason"])),
+        ("Baseline Processing Results",summary.reindex(columns=["Observation","Solution type","Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)","Acceptance","Session","Ratio"])),
+        ("Quality Decisions",qc2.reindex(columns=["ID","Session","Observation","Result","Quality","Acceptance","Strategy","Ratio","Satellites","Interval (s)","Acceptance note","Reason"])),
         ("Station Coordinates (Input Marker Positions)",coords),
         ("Antenna Height and Calibration",st.reindex(columns=["Station","Filename","Receiver","Antenna","Antenna serial","Antenna method","Antenna height (m)","ARP (m)","Solver Up (m)","Calibration"])),
         ("Observed Vectors (m) and Covariance Components (m²)",baselines.reindex(columns=["ID","From","To","dX","dY","dZ","Var_dX","Cov_dXdY","Cov_dXdZ","Var_dY","Cov_dYdZ","Var_dZ"]))]
@@ -192,24 +209,29 @@ def processing_artifacts(meta,baselines,qc,logs,stations,signature=""):
         summary=pd.DataFrame(columns=["Observation","Solution type","Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)"])
         errors["summary"]=f"{type(e).__name__}: {str(e)[:400]}"
     stats,sections,counts=processing_content(baselines,qc,stations,summary)
-    csvs={"processing_results.csv":summary,"processing_qc.csv":qc,"baseline_vectors.csv":baselines,
-          "station_antenna_details.csv":stations.drop(columns=["X","Y","Z"],errors="ignore")}
+    csv_sections=[("BASELINE PROCESSING: Results",summary),("BASELINE PROCESSING: Quality decisions",qc),
+                  ("BASELINE PROCESSING: Observed vectors and covariance",baselines),
+                  ("BASELINE PROCESSING: Station and antenna details",stations.drop(columns=["X","Y","Z"],errors="ignore"))]
     try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report","GNSS Baseline Processing System (RTKLIB Relative Static)",meta,stats,sections,PROC_NOTES,"Baseline Processing Summary")
     except Exception as e:
         errors["pdf"]=f"{type(e).__name__}: {str(e)[:400]}"
         try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report (compact)","GNSS Baseline Processing System",meta,stats,
                   [("Quality Decisions",qc.reindex(columns=["ID","From","To","Result","Reason"]))],PROC_NOTES)
         except Exception as e2: errors["pdf_compact"]=f"{type(e2).__name__}: {str(e2)[:400]}"
-    prefix="baseline_processing/"
+    try: files["csv"]=merged_csv([("PROJECT",metadata_table(meta))]+csv_sections)
+    except Exception as e: errors["csv"]=f"{type(e).__name__}: {str(e)[:300]}"
+    files["zip"]=_bundle({"GEOADJUST_baseline_processing_report.pdf":files.get("pdf"),"GEOADJUST_baseline_processing_results.csv":files.get("csv")},logs)
+    return {"signature":signature,"meta":meta,"counts":counts,"summary":summary,"qc":qc,"files":files,"errors":errors,
+            "csv_sections":csv_sections,"logs":logs}
+
+def _bundle(entries,logs=None):
+    """ZIP with the given {name: bytes} entries (None skipped) plus solver logs."""
     buf=io.BytesIO()
     with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
-        if "pdf" in files: z.writestr(prefix+"GEOADJUST_baseline_processing_report.pdf",files["pdf"])
-        for name,df in csvs.items():
-            try: z.writestr(prefix+name,csv_bytes(df))
-            except Exception as e: errors[name]=f"{type(e).__name__}: {str(e)[:300]}"
-        for name,text in logs.items(): z.writestr(prefix+"solver_logs/"+name,text)
-    files["zip"]=buf.getvalue()
-    return {"signature":signature,"meta":meta,"counts":counts,"summary":summary,"qc":qc,"files":files,"errors":errors}
+        for name,data in entries.items():
+            if data is not None: z.writestr(name,data)
+        for name,text in (logs or {}).items(): z.writestr("solver_logs/"+name,text)
+    return buf.getvalue()
 
 # ---------------------------------------------------------------- adjustment report
 ADJ_NOTES=["Coordinates are marker coordinates on the WGS 84 ellipsoid; no datum or epoch transformation is applied.",
@@ -217,7 +239,7 @@ ADJ_NOTES=["Coordinates are marker coordinates on the WGS 84 ellipsoid; no datum
            "Fixed controls are hard constraints. Coordinate uncertainty is a priori, conditioned on exact fixed controls; a passed test is not independent proof of accuracy.",
            "Constraint checks compare adjusted coordinates with the known marker coordinates in the station table. Differences are estimated minus known; the 3D vector is sqrt(dX² + dY² + dZ²)."]
 
-def adjustment_content(result,active,controls,con_mode="",checks=None):
+def adjustment_content(result,active,controls,con_mode="",checks=None,conf=.95):
     stations=result["stations"]; s=result["stats"]
     lo,hi=s["Chi-square lower"],s["Chi-square upper"]
     vf=s["Variance factor"]
@@ -239,6 +261,7 @@ def adjustment_content(result,active,controls,con_mode="",checks=None):
         ("Adjusted Coordinates (ECEF Metres) and Precision",stations[["Station","X (m)","Y (m)","Z (m)","sX (mm)","sY (mm)","sZ (mm)"]]),
         ("Confidence Ellipse (mm)",stations[["Station","Ellipse major (mm)","Ellipse minor (mm)","Ellipse azimuth (deg)"]]),
         ("Observed Vector Corrections",residuals.reindex(columns=[c for c in ["ID","Session","From","To","Length (m)","vX (mm)","vY (mm)","vZ (mm)","Standardized vX","Standardized vY","Standardized vZ"] if c in residuals])),
+        (f"Relative Precision of Observed Lines ({conf:.0%})",relative_precision(result,active,conf)),
         ("Loop Closures",result["loops"])]
     if checks:
         sections.append(("Constraint Check Overview (Fixed vs Connected Stations)",checks["overview"][["Case","Constraint","Fixed station(s)","Connected stations (checking)"]]))
@@ -250,26 +273,28 @@ def adjustment_content(result,active,controls,con_mode="",checks=None):
     return stats,sections
 
 def adjustment_artifacts(meta,result,active,controls,con_mode,checks,processing=None):
-    """Adjustment PDF + CSVs bundled as one ZIP (with the processing bundle when available)."""
+    """Adjustment + (optional) processing results: both PDFs and ONE merged CSV in a ZIP."""
     meta=dict(meta); meta["Completed (UTC)"]=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    stats,sections=adjustment_content(result,active,controls,con_mode,checks)
+    conf=result["stats"]["Confidence"]
+    stats,sections=adjustment_content(result,active,controls,con_mode,checks,conf)
     files={};errors={}
     try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Network Adjustment Report","Geodetic Network Least Squares Adjustment System (3D ECEF Baseline Model)",meta,stats,sections,ADJ_NOTES,"Adjustment Statistical Summary")
     except Exception as e: errors["pdf"]=f"{type(e).__name__}: {str(e)[:400]}"
-    csvs={"input_baselines.csv":active,"fixed_controls.csv":controls,"adjusted_coordinates.csv":result["stations"],
-          "observed_vector_corrections.csv":result["residuals"],"loop_closures.csv":result["loops"],
-          "adjustment_statistics.csv":metadata_table(result["stats"]).astype(str)}
+    csv_sections=[("PROJECT",metadata_table(meta))]
+    if processing: csv_sections+=processing["csv_sections"]
+    csv_sections+=[("ADJUSTMENT: Statistics",metadata_table(result["stats"]).astype(str)),
+                   ("ADJUSTMENT: Fixed controls",controls),("ADJUSTMENT: Input baselines",active),
+                   ("ADJUSTMENT: Adjusted coordinates",result["stations"]),
+                   ("ADJUSTMENT: Observed vector corrections",result["residuals"]),
+                   ("ADJUSTMENT: Relative precision of observed lines",relative_precision(result,active,conf)),
+                   ("ADJUSTMENT: Loop closures",result["loops"])]
     if checks:
-        csvs.update({"constraint_overview.csv":checks["overview"],"constraint_summary.csv":checks["summary"],"constraint_detail.csv":checks["detail"]})
-    buf=io.BytesIO()
-    with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
-        if "pdf" in files: z.writestr("adjustment/GEOADJUST_3D_adjustment_report.pdf",files["pdf"])
-        for name,df in csvs.items():
-            try: z.writestr("adjustment/"+name,csv_bytes(df))
-            except Exception as e: errors[name]=f"{type(e).__name__}: {str(e)[:300]}"
-        z.writestr("adjustment/coordinate_covariance.csv",csv_bytes(result["coordinate_covariance"],index=True))
-        if processing and "zip" in processing["files"]:
-            with zipfile.ZipFile(io.BytesIO(processing["files"]["zip"])) as src:
-                for n in src.namelist(): z.writestr(n,src.read(n))
-    files["zip"]=buf.getvalue()
+        csv_sections+=[("CONSTRAINT CHECKS: Overview",checks["overview"]),("CONSTRAINT CHECKS: Summary (3D vector)",checks["summary"]),
+                       ("CONSTRAINT CHECKS: Detail (known - estimated - difference)",checks["detail"])]
+    csv_sections.append(("ADJUSTMENT: Coordinate covariance",result["coordinate_covariance"].reset_index().rename(columns={"index":"Parameter"})))
+    try: files["csv"]=merged_csv(csv_sections)
+    except Exception as e: errors["csv"]=f"{type(e).__name__}: {str(e)[:300]}"
+    entries={"GEOADJUST_3D_adjustment_report.pdf":files.get("pdf"),"GEOADJUST_3D_results.csv":files.get("csv")}
+    if processing: entries={"GEOADJUST_baseline_processing_report.pdf":processing["files"].get("pdf"),**entries}
+    files["zip"]=_bundle(entries,processing["logs"] if processing else None)
     return {"files":files,"errors":errors}
