@@ -208,18 +208,27 @@ def auto_interval(overlap_min):
     if not np.isfinite(m): return 30
     return 5 if m<=30 else 15 if m<=120 else 30 if m<=720 else 60
 
+# --- Replace phase_rms() in rinex_processor.py ---
 def phase_rms(path):
-    """RMS of carrier-phase residuals (m) from the RTKLIB solution-status file."""
+    """RMS of carrier-phase residuals (m) from the RTKLIB solution-status file,
+    excluding invalid/outlier spikes > 1.0 m so long-baseline RMS is representative.
+    """
     try:
-        acc=n=0
+        acc = 0.0
+        n = 0
         for line in Path(path).read_text(errors="replace").splitlines():
-            if not line.startswith("$SAT"): continue
-            p=line.split(",")
-            if len(p)<10 or int(float(p[9]))!=1: continue
-            r=float(p[8])
-            if r!=0 and np.isfinite(r): acc+=r*r; n+=1
-        return float(np.sqrt(acc/n)) if n else np.nan
-    except (OSError,ValueError,IndexError): return np.nan
+            if not line.startswith("$SAT"):
+                continue
+            p = line.split(",")
+            if len(p) < 10 or int(float(p[9])) != 1:
+                continue
+            r = float(p[8])
+            if np.isfinite(r) and 0.0 < abs(r) <= 1.0:
+                acc += r * r
+                n += 1
+        return float(np.sqrt(acc / n)) if n else np.nan
+    except (OSError, ValueError, IndexError):
+        return np.nan
 
 def _text(v):
     return v.decode("utf-8",errors="replace") if isinstance(v,bytes) else str(v or "")
