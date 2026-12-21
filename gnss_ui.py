@@ -37,7 +37,7 @@ def _jobs():
     """
     return {}
 
-def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta):
+def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta,precise=None):
     job={"sig":sig,"state":"running","done":0,"total":len(plans),"rows":[],"result":None,
          "report":None,"error":"","started":time.time(),"loaded":False}
     solver=solver.copy()
@@ -45,7 +45,7 @@ def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta):
         try:
             def prog(f): job["done"]=int(round(f*len(plans)))
             def part(rows): job["rows"]=list(rows)
-            vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,prog,atx,aliases,part)
+            vectors,quality,logs=process_pairs(ob,nb,solver,plans,settings,prog,atx,aliases,part,precise)
             job["result"]=(vectors,quality,logs)
             job["report"]=processing_artifacts(proc_meta,vectors,quality,logs,solver,sig)
             job["state"]="done"
@@ -184,7 +184,7 @@ def processing_downloads(report,last=False,sig=""):
     else: st.success("Baseline processing finished. Your report is ready to download.")
     for col,(label,value) in zip(st.columns(len(counts)),counts.items()): col.metric(label,value)
     if "zip" in files:
-        st.download_button("Download baseline processing results (ZIP: PDF + CSV)",files["zip"],"GEOADJUST_baseline_processing.zip",
+        st.download_button("Download baseline processing results (ZIP: PDF + one CSV)",files["zip"],"GEOADJUST_baseline_processing.zip",
                            mime="application/zip",key="g3_report_zip"+("_last" if last else ""),type="primary")
     if report["errors"]:
         st.warning("Part of the detailed report could not be generated. The ZIP still contains the available results.")
@@ -196,7 +196,8 @@ def processing_downloads(report,last=False,sig=""):
         table=pd.DataFrame({"Save":True,"Observation":summary["Observation"],"Solution type":summary["Solution type"],
                             "Horiz. precision (95%) (m)":summary["Horiz. precision (95%) (m)"],
                             "Vert. precision (95%) (m)":summary["Vert. precision (95%) (m)"],
-                            "RMS (m)":summary["RMS (m)"],"Length (m)":summary["Length (m)"]})
+                            "RMS (m)":summary["RMS (m)"],"Length (m)":summary["Length (m)"],
+                            "Acceptance":summary["Acceptance"] if "Acceptance" in summary else ""})
         cfg={c:st.column_config.NumberColumn(c,format="%.3f") for c in ["Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)"]}
         if last:
             st.dataframe(table.drop(columns="Save"),hide_index=True,use_container_width=True,column_config=cfg)
@@ -206,7 +207,7 @@ def processing_downloads(report,last=False,sig=""):
             saved=summary.loc[edited["Save"].to_numpy(bool),"ID"].tolist()
             st.caption(f"{len(saved)} observations selected for saving. Only ticked baselines are used in the network adjustment.")
     with st.expander("Quality decisions for every requested baseline",expanded=summary.empty):
-        st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Ratio","Satellites","Interval (s)","Reason"]),hide_index=True,use_container_width=True)
+        st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Acceptance","Strategy","Ratio","Satellites","Interval (s)","Acceptance note","Reason"]),hide_index=True,use_container_width=True)
     return saved
 
 def _render_gnss_workflow(observer="",report_context=None):
@@ -346,17 +347,40 @@ def _render_gnss_workflow(observer="",report_context=None):
                 explicit_coords={r["Station"]:r[["Latitude","Longitude","Height"]].to_numpy(float) for _,r in selected_controls.iterrows()}
             st.subheader("3. Static processing settings")
             a,b,c=st.columns(3)
-            freq=a.selectbox("Frequencies",[1,2,3],index=1,key="g3_freq")
+            freq=a.selectbox("Frequency",[1,2,3],index=1,key="g3_freq",
+                             format_func=lambda x:{1:"Single frequency (L1)",2:"Dual frequency (L1+L2)",3:"Multiple frequencies (L1+L2+L5)"}[x])
             mask=b.number_input("Elevation mask (°)",0,45,15,key="g3_mask")
             systems=c.multiselect("Constellations",["GPS","GLONASS","Galileo","BeiDou","QZSS"],default=["GPS"],key="g3_systems")
             a,b,c=st.columns(3)
-            ratio=DEFAULT_AMBIGUITY_RATIO
             sat=a.number_input("Minimum satellites",4,40,5,key="g3_sat")
             imode=b.selectbox("Interval",["Auto","Custom"],key="g3_interval_mode",
                               help="Auto picks 5 s (up to 30 min of common data), 15 s (up to 2 h), 30 s (up to 12 h) or 60 s (longer). Custom: minimum 1 s.")
             isec=c.number_input("Custom interval (s)",1,300,30,1,key="g3_interval_s",disabled=imode=="Auto")
             interval=0 if imode=="Auto" else int(isec)
-            allow=st.checkbox("Allow float solutions",False,key="g3_float")
+            a,b,c=st.columns(3)
+            solution_type=a.selectbox("Solution type",["Fixed","Float"],key="g3_soltype",
+                                      help="Fixed: integer ambiguities are resolved when possible. Float: the processor is forced to create float solutions only.")
+            residuals=b.checkbox("Generate residuals (RMS)",True,key="g3_residuals")
+            auto_strategy=c.checkbox("Automatic processing strategy",True,key="g3_auto_strategy",
+                                     help="Chooses ionosphere / troposphere handling from the baseline length and, if the ambiguities are not fixed, tries the next option. Slower but fixes more baselines.")
+            allow=st.checkbox("Allow float solutions (when ambiguities cannot be fixed)",False,key="g3_float")
+            precise_up=st.file_uploader("Precise ephemeris (optional): SP3 orbit and CLK clock files",accept_multiple_files=True,
+                                        type=["sp3","clk","eph","gz","z","sp3_30s","clk_30s","clk_05s"],key="g3_precise",
+                                        help="Ephemeris type is Automatic: broadcast when nothing is uploaded, precise when files are provided. Strongly recommended for baselines longer than about 100 km.")
+            precise=[(f.name,f.getvalue()) for f in (precise_up or [])]
+            with st.expander("Quality — acceptance criteria (Trimble Business Center defaults)"):
+                st.caption("A baseline is flagged / fails when its horizontal or vertical precision (95%) exceeds the constant + ppm of baseline length.")
+                crit={}
+                for label,key,defs in [("If horizontal precision >","h",((0.05,1.0),(0.10,1.0))),("If vertical precision >","v",((0.10,1.0),(0.20,1.0)))]:
+                    c0,c1,c2,c3,c4=st.columns([1.4,1,1,1,1])
+                    c0.markdown(f"**{label}**")
+                    fc=c1.number_input("Flag (m)",0.0,10.0,defs[0][0],0.005,format="%.3f",key=f"g3_{key}_flag_c")
+                    fp=c2.number_input("Flag (ppm)",0.0,100.0,defs[0][1],0.5,key=f"g3_{key}_flag_p")
+                    lc=c3.number_input("Fail (m)",0.0,10.0,defs[1][0],0.005,format="%.3f",key=f"g3_{key}_fail_c")
+                    lp=c4.number_input("Fail (ppm)",0.0,100.0,defs[1][1],0.5,key=f"g3_{key}_fail_p")
+                    crit[f"{key}_flag"]=(fc,fp); crit[f"{key}_fail"]=(lc,lp)
+                ratio=st.number_input("Ambiguity validation ratio (RTKLIB)",1.5,10.0,DEFAULT_AMBIGUITY_RATIO,0.5,key="g3_ratio",
+                                      help="Ratio of the best two integer candidates. RTKLIB default 3.0; lower values fix more baselines but accept weaker fixes.")
             involved={i for pair in plans for i in (pair["a"],pair["b"]) if i is not None}
             bases={pair["a"] for pair in plans if pair["a"] is not None}
             issues=[f"{solver.loc[i,'Station']}: {height_errors[i]}" for i in sorted(involved) if i in height_errors]
@@ -381,13 +405,17 @@ def _render_gnss_workflow(observer="",report_context=None):
             for msg in issues: st.error(msg)
             settings={"freq_num":freq,"frequency":{1:"l1",2:"l1+l2",3:"l1+l2+l5"}[freq],"elevation":mask,
                       "navsys":sum({"GPS":1,"GLONASS":4,"Galileo":8,"BeiDou":32,"QZSS":16}[s] for s in systems),
-                      "ratio":ratio,"min_sat":sat,"max_std":1000.0,"float":allow,"interval":interval,"workers":3}
-            proc_meta={**meta,"Processing":"Relative static, combined forward/backward; broadcast ephemeris",
+                      "ratio":ratio,"min_sat":sat,"max_std":1000.0,"float":allow or solution_type=="Float","interval":interval,"workers":3,
+                      "solution_type":solution_type,"residuals":residuals,"auto_strategy":auto_strategy,"criteria":crit}
+            proc_meta={**meta,"Processing":"Relative static, combined forward/backward; "+("precise ephemeris" if precise else "broadcast ephemeris"),
+                       "Solution type":solution_type,"Automatic strategy":"Yes" if auto_strategy else "No",
+                       "Acceptance (h flag/fail)":f"{crit['h_flag'][0]:g} m + {crit['h_flag'][1]:g} ppm / {crit['h_fail'][0]:g} m + {crit['h_fail'][1]:g} ppm",
+                       "Acceptance (v flag/fail)":f"{crit['v_flag'][0]:g} m + {crit['v_flag'][1]:g} ppm / {crit['v_fail'][0]:g} m + {crit['v_fail'][1]:g} ppm",
                        "Frequencies":freq,"Constellations":", ".join(systems),"Elevation mask (deg)":mask,
                        "Min ratio":ratio,"Min satellites":sat,"Float allowed":allow,"Catalogue":source,
                        "Interval (s)":interval or "Auto",
                        "Workflow":"Single baseline processing only" if single else "Network baseline processing"}
-            source_sig=digest(file_sig,solver.to_csv(index=False),chosen.to_csv(index=False),json.dumps(plans),json.dumps(settings),atx,single)
+            source_sig=digest(file_sig,solver.to_csv(index=False),chosen.to_csv(index=False),json.dumps(plans),json.dumps(settings),atx,single,*[digest(n,b) for n,b in precise])
             verified=st.checkbox("I verified the antenna measurement methods, heights, session assignment and base coordinates.",key="g3_proc_verify_"+source_sig[:16])
             sid=st.session_state.setdefault("g3_sid",uuid.uuid4().hex)
             job=_jobs().get(sid)
@@ -396,7 +424,7 @@ def _render_gnss_workflow(observer="",report_context=None):
                          disabled=running or not executable() or not plans or bool(issues) or bool(pair_error) or not systems or not verified):
                 st.session_state.pop("g3_processed",None)
                 st.session_state.pop("g3_last_processing_report",None)
-                job=_start_job(sid,source_sig,ob,nb,solver,plans,settings,atx if aliases else None,aliases,proc_meta)
+                job=_start_job(sid,source_sig,ob,nb,solver,plans,settings,atx if aliases else None,aliases,proc_meta,precise)
                 running=True
             if running:
                 st.info("RTKLIB is running in the background. You can leave this page open; the report appears here automatically when it finishes.")
@@ -493,7 +521,7 @@ def _render_gnss_workflow(observer="",report_context=None):
     st.subheader("6. Adjusted network and reports")
     has_processing=bool(processing_report)
     if "zip" in art["files"]:
-        st.download_button("Download results (ZIP: "+("baseline processing + adjustment" if has_processing else "adjustment")+" PDF + CSV)",art["files"]["zip"],
+        st.download_button("Download results (ZIP: "+("baseline processing + adjustment" if has_processing else "adjustment")+" PDF + one CSV)",art["files"]["zip"],
                            "GEOADJUST_3D_results.zip",mime="application/zip",key="g3_results_zip",type="primary")
     if art["errors"]:
         with st.expander("Report generation diagnostics"):
@@ -523,6 +551,10 @@ def _render_gnss_workflow(observer="",report_context=None):
                     with cols[n%len(cols)]:
                         st.caption(f"Station: {name}")
                         st.dataframe(blk.set_index(""),use_container_width=True,column_config={c:st.column_config.NumberColumn(c,format="%.4f") for c in ["X (m)","Y (m)","Z (m)"]})
+    from network_3d import relative_precision
+    st.subheader("Relative precision of observed lines")
+    st.dataframe(relative_precision(r,active,conf),hide_index=True,use_container_width=True,
+                 column_config={c:st.column_config.NumberColumn(c,format="%.4f") for c in relative_precision(r,active,conf).columns if "(m)" in c})
     with st.expander("Full coordinates and precision"): st.dataframe(r["stations"],hide_index=True,use_container_width=True)
     with st.expander("Residuals",expanded=True): st.dataframe(r["residuals"],hide_index=True,use_container_width=True)
     with st.expander("Adjustment statistics"): st.dataframe(metadata_table(s).astype(str),hide_index=True)
