@@ -365,10 +365,12 @@ def make_pdf(r, project_meta):
     return pdf_buffer.getvalue()
 
 
-def render_traverse():
+def _render_traverse():
+    from workspace_state import saved_uploader, saved_editor, saved_choice, clear_controls, forget
     import streamlit as st
 
     st.header('📐 2D Traverse Network Adjustment')
+    clear_controls('2d')
     st.caption('Bowditch Method (Compass Rule) — Bearings & Angles in DDD.MMSS Format')
 
     default_observer = st.session_state.get("app_auth", {}).get("username", "Surveyor")
@@ -402,9 +404,9 @@ def render_traverse():
 
     col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
     with col_cfg1:
-        kind = st.radio('Traverse Type', ['Closed loop', 'Link (known start and end)'], key='tr2_kind')
+        kind = saved_choice(st.radio, 'Traverse Type', ['Closed loop', 'Link (known start and end)'], key='tr2_kind')
     with col_cfg2:
-        mode = st.radio('Observation Type', ['Bearing', 'Angle'], key='tr2_mode').lower()
+        mode = saved_choice(st.radio, 'Observation Type', ['Bearing', 'Angle'], key='tr2_mode').lower()
     with col_cfg3:
         custom_filename_2d = st.text_input(
             "Output Filename Base",
@@ -458,10 +460,10 @@ def render_traverse():
     )
 
     st.markdown("---")
-    method = st.radio('Select Data Input Method:', ['✍️ Manual Key-in', '📁 Upload CSV / Excel File'], horizontal=True, key='tr2_input')
+    method = saved_choice(st.radio, 'Select Data Input Method:', ['✍️ Manual Key-in', '📁 Upload CSV / Excel File'], horizontal=True, key='tr2_input')
 
     if method == '✍️ Manual Key-in':
-        df = st.data_editor(
+        df = saved_editor(st.data_editor, 
             pd.DataFrame({c: pd.Series(dtype='float64' if c == 'Distance' else 'str') for c in cols}),
             num_rows='dynamic',
             key='tr2_editor_' + mode,
@@ -475,7 +477,7 @@ def render_traverse():
             }
         )
     else:
-        f = st.file_uploader('Upload Traverse File (.csv or .xlsx)', type=['csv', 'xlsx'], key='tr2_upload_' + mode)
+        f = saved_uploader(st.file_uploader, 'Upload Traverse File (.csv or .xlsx)', type=['csv', 'xlsx'], key='tr2_upload_' + mode)
         if f is None:
             return
         try:
@@ -520,10 +522,11 @@ def render_traverse():
 
     signature = repr((proj_name, proj_date, proj_inst, proj_obs, kind, mode, start, end, initial, closing, final, df.to_json(orient='split')))
     if st.button('🚀 Run 2D Bowditch Adjustment', type='primary', use_container_width=True, key='tr2_run', disabled=df.empty):
-        st.session_state.pop('tr2_result', None)
         try:
             r = adjust_traverse(df, start, end, mode, initial, closing, final)
+            pdf = make_pdf(r, st.session_state['tr2_proj_meta'])
             st.session_state['tr2_result'] = (signature, r)
+            st.session_state['tr2_result_report'] = (pdf, custom_filename_2d)
             st.success('2D Bowditch Adjustment Complete!')
         except (ValueError, TypeError, OverflowError) as exc:
             st.error(str(exc))
@@ -593,12 +596,28 @@ def render_traverse():
     st.markdown("---")
 
     # --- Download Official PDF Report Button ---
-    pdf_bytes_2d = make_pdf(r, st.session_state["tr2_proj_meta"])
+    pdf_bytes_2d, report_name = st.session_state["tr2_result_report"]
+    st.session_state["_tr2_output_shown"] = True
     st.download_button(
         label="📄 Download Official PDF Report with Header",
         data=pdf_bytes_2d,
-        file_name=f"{custom_filename_2d}.pdf",
+        file_name=f"{report_name}.pdf",
         mime="application/pdf",
         use_container_width=True,
         key="tr2_pdf"
     )
+
+def render_traverse():
+    import streamlit as st
+    st.session_state["_tr2_output_shown"] = False
+    try:
+        _render_traverse()
+    finally:
+        saved = st.session_state.get("tr2_result")
+        report = st.session_state.get("tr2_result_report")
+        if saved and report and not st.session_state.get("_tr2_output_shown"):
+            st.subheader("Last completed traverse adjustment")
+            st.info("Saved result; it may not match current inputs. Recalculate if inputs changed.")
+            st.dataframe(saved[1]["stations"], use_container_width=True, hide_index=True)
+            st.download_button("Download saved PDF report", report[0], report[1]+".pdf",
+                               mime="application/pdf", key="tr2_saved_pdf")
