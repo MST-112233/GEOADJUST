@@ -3,6 +3,7 @@ import hashlib, io, json, threading, time, uuid
 import numpy as np
 import pandas as pd
 import streamlit as st
+from workspace_state import saved_uploader, saved_editor, saved_choice, clear_controls, forget
 from network_3d import COLS, normalize_baselines, station_names, loop_closures, adjust_3d_network
 from rinex_processor import file_bytes, inspect_rinex, process_pairs, executable
 from gnss_sessions import (to_xyz,to_llh,baseline_catalog,resolve_baselines,UNAVAILABLE,session_options,
@@ -36,6 +37,11 @@ def _jobs():
     background thread that no rerun can interrupt; the UI only reads its state.
     """
     return {}
+
+def discard_job(sid):
+    """Detach cleared/expired processing results; a running worker cannot publish again."""
+    if sid:
+        _jobs().pop(sid, None)
 
 def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta,precise=None):
     job={"sig":sig,"state":"running","done":0,"total":len(plans),"rows":[],"result":None,
@@ -140,10 +146,10 @@ def first_coords(sessions):
     return coords
 
 def control_editor(edges,coords,key,mode_key):
-    mode=st.radio("Adjustment constraint (for the adjusted coordinates)",["Minimum","Maximum"],format_func=lambda x:"Minimum constraint — one fixed station" if x=="Minimum" else "Maximum constraint — multiple fixed stations",
+    mode=saved_choice(st.radio, "Adjustment constraint (for the adjusted coordinates)",["Minimum","Maximum"],format_func=lambda x:"Minimum constraint — one fixed station" if x=="Minimum" else "Maximum constraint — multiple fixed stations",
                   horizontal=True,key=mode_key)
     st.caption("Tick the stations to hold fixed in each constraint column. Defaults are only suggestions. The coordinates here are the KNOWN marker coordinates used for fixing and for the constraint checks, so correct any approximate values.")
-    table=st.data_editor(dms_table(control_defaults(edges,coords)),key=key,hide_index=True,disabled=["Station"],
+    table=saved_editor(st.data_editor, dms_table(control_defaults(edges,coords)),key=key,hide_index=True,disabled=["Station"],
                          column_config={**coordinate_columns(),
                                         "Minimum":st.column_config.CheckboxColumn("Minimum constraint",help="Fix one station per connected network"),
                                         "Maximum":st.column_config.CheckboxColumn("Maximum constraint",help="Fix several known stations")},use_container_width=True)
@@ -158,7 +164,7 @@ def choose_model(row,models,key_prefix):
     needs_upload=(model is None and geometry is None) or method in SPECIAL_METHODS or (method==PHASE_METHOD and model is not None and "G01" not in model.pco)
     if needs_upload:
         label=f"{row['Station']} — {name or 'Unknown antenna'}"
-        files=st.file_uploader(label+" · upload ATX / CSV",type=["atx","gz","csv"],
+        files=saved_uploader(st.file_uploader, label+" · upload ATX / CSV",type=["atx","gz","csv"],
                    accept_multiple_files=True,key=key_prefix+"_files",
                    help="For special measurement methods, include a CSV with verified method offset and radius.")
         files=files or []
@@ -202,7 +208,7 @@ def processing_downloads(report,last=False,sig=""):
         if last:
             st.dataframe(table.drop(columns="Save"),hide_index=True,use_container_width=True,column_config=cfg)
         else:
-            edited=st.data_editor(table,key="g3_save_"+sig[:16],hide_index=True,disabled=[c for c in table if c!="Save"],
+            edited=saved_editor(st.data_editor, table,key="g3_save_"+sig[:16],hide_index=True,disabled=[c for c in table if c!="Save"],
                                   column_config={"Save":st.column_config.CheckboxColumn("Save"),**cfg},use_container_width=True)
             saved=summary.loc[edited["Save"].to_numpy(bool),"ID"].tolist()
             st.caption(f"{len(saved)} observations selected for saving. Only ticked baselines are used in the network adjustment.")
@@ -215,7 +221,7 @@ def _render_gnss_workflow(observer="",report_context=None):
     project=a.text_input("Project name","3D GNSS Control Network",key="g3_project")
     date=b.date_input("Survey date",key="g3_date")
     frame=c.text_input("Datum","WGS 84",key="g3_datum")
-    mode=st.radio("Input method",["Import baseline CSV / Excel","Process RINEX observation + navigation"],horizontal=True,key="g3_mode")
+    mode=saved_choice(st.radio, "Input method",["Import baseline CSV / Excel","Process RINEX observation + navigation"],horizontal=True,key="g3_mode")
     meta={"Project":project,"Survey date":str(date),"Observer":observer,"Datum":frame,"Input method":mode}
     df=None; qc=pd.DataFrame(); source_sig=""; coords={}; constraints=None; occupations=None; save_ids=None; processing_report=None
     if mode.startswith("Import"):
@@ -223,9 +229,9 @@ def _render_gnss_workflow(observer="",report_context=None):
         st.caption("dX, dY, dZ = TO minus FROM in metres. Covariance elements in m².")
         template=pd.DataFrame([["A","B",100.,200.,10.,.0001,0.,0.,.0001,0.,.0001]],columns=COLS)
         st.download_button("Baseline CSV template",template.to_csv(index=False),"baseline_template.csv",key="g3_template")
-        f=st.file_uploader("Baseline file",type=["csv","xlsx"],key="g3_baseline")
+        f=saved_uploader(st.file_uploader, "Baseline file",type=["csv","xlsx"],key="g3_baseline")
         header=st.checkbox("File has column headers",True,key="g3_header")
-        direction=st.radio("First columns",["From, To","To, From"],horizontal=True,key="g3_direction",disabled=header)
+        direction=saved_choice(st.radio, "First columns",["From, To","To, From"],horizontal=True,key="g3_direction",disabled=header)
         if f:
             try:
                 raw=f.getvalue()
@@ -240,8 +246,8 @@ def _render_gnss_workflow(observer="",report_context=None):
         st.subheader("1. Import GNSS observations")
         if not executable(): st.warning("RTKLIB rnx2rtkp not installed on server. CSV / Excel adjustment still works.")
         a,b=st.columns(2)
-        obs=a.file_uploader("RINEX observation files (2–20)",accept_multiple_files=True,key="g3_obs")
-        nav=b.file_uploader("RINEX navigation files",accept_multiple_files=True,key="g3_nav")
+        obs=saved_uploader(a.file_uploader, "RINEX observation files (2–20)",accept_multiple_files=True,key="g3_obs")
+        nav=saved_uploader(b.file_uploader, "RINEX navigation files",accept_multiple_files=True,key="g3_nav")
         st.caption("RINEX 2/3, optionally gzip. Decompress compact/Hatanaka files first. Occupations are grouped into overlapping observation sessions.")
         if not obs or not nav: return
         try:
@@ -272,7 +278,7 @@ def _render_gnss_workflow(observer="",report_context=None):
                              "Measured (m)":x["Up"],"Start":x["Start"]})
             st.caption("Coordinates: degrees minutes seconds with N/S/E/W. Edit station, filename label, coordinates, antenna type / serial, antenna method and height. The antenna height is read from the RINEX header; the default method is Bottom of antenna mount (CORS). Correct the height if necessary.")
             display=dms_table(pd.DataFrame(rows))
-            edited=st.data_editor(display,key="g3_sessions_v3_"+file_sig,hide_index=True,
+            edited=saved_editor(st.data_editor, display,key="g3_sessions_v3_"+file_sig,hide_index=True,
                       disabled=["Occupation","Receiver","Start"],use_container_width=True,
                       column_order=["Station","Filename","Latitude","Longitude","Height","Antenna","Antenna serial","Receiver","Method","Measured (m)","Start"],
                       column_config={**coordinate_columns(),
@@ -316,7 +322,7 @@ def _render_gnss_workflow(observer="",report_context=None):
                 return
             if single: candidates["Use"]=True
             pair_key=digest(file_sig,tuple((a,b,tuple(sorted(opts))) for (a,b),opts in options.items()),single)[:20]
-            selected=st.data_editor(candidates,key="g3_pairs_v3_"+pair_key,hide_index=True,
+            selected=saved_editor(st.data_editor, candidates,key="g3_pairs_v3_"+pair_key,hide_index=True,
                 disabled=[c for c in candidates if c not in (["Session"] if single else ["Use","Session"])],use_container_width=True,
                 column_config={"Session":st.column_config.SelectboxColumn("Session",options=session_options(options)+[UNAVAILABLE],required=True,
                                    help="Choose session 1-5. Only sessions in which both stations were observed at the same time can be used; the default is the best available session."),
@@ -347,24 +353,24 @@ def _render_gnss_workflow(observer="",report_context=None):
                 explicit_coords={r["Station"]:r[["Latitude","Longitude","Height"]].to_numpy(float) for _,r in selected_controls.iterrows()}
             st.subheader("3. Static processing settings")
             a,b,c=st.columns(3)
-            freq=a.selectbox("Frequency",[1,2,3],index=1,key="g3_freq",
+            freq=saved_choice(a.selectbox, "Frequency",[1,2,3],index=1,key="g3_freq",
                              format_func=lambda x:{1:"Single frequency (L1)",2:"Dual frequency (L1+L2)",3:"Multiple frequencies (L1+L2+L5)"}[x])
             mask=b.number_input("Elevation mask (°)",0,45,15,key="g3_mask")
-            systems=c.multiselect("Constellations",["GPS","GLONASS","Galileo","BeiDou","QZSS"],default=["GPS"],key="g3_systems")
+            systems=saved_choice(c.multiselect, "Constellations",["GPS","GLONASS","Galileo","BeiDou","QZSS"],default=["GPS"],key="g3_systems")
             a,b,c=st.columns(3)
             sat=a.number_input("Minimum satellites",4,40,5,key="g3_sat")
-            imode=b.selectbox("Interval",["Auto","Custom"],key="g3_interval_mode",
+            imode=saved_choice(b.selectbox, "Interval",["Auto","Custom"],key="g3_interval_mode",
                               help="Auto picks 5 s (up to 30 min of common data), 15 s (up to 2 h), 30 s (up to 12 h) or 60 s (longer). Custom: minimum 1 s.")
             isec=c.number_input("Custom interval (s)",1,300,30,1,key="g3_interval_s",disabled=imode=="Auto")
             interval=0 if imode=="Auto" else int(isec)
             a,b,c=st.columns(3)
-            solution_type=a.selectbox("Solution type",["Fixed","Float"],key="g3_soltype",
+            solution_type=saved_choice(a.selectbox, "Solution type",["Fixed","Float"],key="g3_soltype",
                                       help="Fixed: integer ambiguities are resolved when possible. Float: the processor is forced to create float solutions only.")
             residuals=b.checkbox("Generate residuals (RMS)",True,key="g3_residuals")
             auto_strategy=c.checkbox("Automatic processing strategy",True,key="g3_auto_strategy",
                                      help="Chooses ionosphere / troposphere handling from the baseline length and, if the ambiguities are not fixed, tries the next option. Slower but fixes more baselines.")
             allow=st.checkbox("Allow float solutions (when ambiguities cannot be fixed)",False,key="g3_float")
-            precise_up=st.file_uploader("Precise ephemeris (optional): SP3 orbit and CLK clock files",accept_multiple_files=True,
+            precise_up=saved_uploader(st.file_uploader, "Precise ephemeris (optional): SP3 orbit and CLK clock files",accept_multiple_files=True,
                                         type=["sp3","clk","eph","gz","z","sp3_30s","clk_30s","clk_05s"],key="g3_precise",
                                         help="Ephemeris type is Automatic: broadcast when nothing is uploaded, precise when files are provided. Strongly recommended for baselines longer than about 100 km.")
             precise=[(f.name,f.getvalue()) for f in (precise_up or [])]
@@ -422,8 +428,6 @@ def _render_gnss_workflow(observer="",report_context=None):
             running=bool(job and job["state"]=="running")
             if st.button("Process all baselines" if single else "Process selected baselines",key="g3_run",type="primary",
                          disabled=running or not executable() or not plans or bool(issues) or bool(pair_error) or not systems or not verified):
-                st.session_state.pop("g3_processed",None)
-                st.session_state.pop("g3_last_processing_report",None)
                 job=_start_job(sid,source_sig,ob,nb,solver,plans,settings,atx if aliases else None,aliases,proc_meta,precise)
                 running=True
             if running:
@@ -432,11 +436,13 @@ def _render_gnss_workflow(observer="",report_context=None):
                 _job_monitor(sid)
                 return
             if job and job["state"] in ("done","failed") and not job["loaded"] and job["sig"]==source_sig:
-                job["loaded"]=True
                 if job["error"]: st.error(f"Processing stopped early: {job['error']}")
                 if job["result"] is not None:
                     st.session_state["g3_processed"]=(source_sig,job["result"])
                     if job["report"] is not None: st.session_state["g3_last_processing_report"]=job["report"]
+                from workspace_state import checkpoint
+                checkpoint()
+                job["loaded"]=True
             if st.session_state.get("g3_processed",(None,))[0]==source_sig:
                 df,qc,logs=st.session_state["g3_processed"][1]
                 occupations=solver.copy()
@@ -460,7 +466,7 @@ def _render_gnss_workflow(observer="",report_context=None):
         active=df[df["ID"].isin(save_ids)].reset_index(drop=True)
     else:
         review=df.copy();review.insert(0,"Use",True)
-        chosen=st.data_editor(review,key="g3_review_"+source_sig[:16],disabled=list(df.columns),hide_index=True,use_container_width=True)
+        chosen=saved_editor(st.data_editor, review,key="g3_review_"+source_sig[:16],disabled=list(df.columns),hide_index=True,use_container_width=True)
         active=chosen.loc[chosen["Use"],list(df.columns)].reset_index(drop=True)
     if active.empty: st.info("Select at least one baseline.");return
     loops=loop_closures(active)
@@ -488,10 +494,10 @@ def _render_gnss_workflow(observer="",report_context=None):
     if run_max:
         options=list(range(2,len(names)))
         if options:
-            sizes=st.multiselect("Number of fixed stations (all combinations are checked)",options,default=[len(names)-1],key="g3_max_sizes_"+str(len(names)))
+            sizes=saved_choice(st.multiselect, "Number of fixed stations (all combinations are checked)",options,default=[len(names)-1],key="g3_max_sizes_"+str(len(names)))
             st.caption("The stations ticked in the Maximum constraint column are also checked as one extra case when fewer than all stations are ticked.")
         else: st.caption("Maximum constraint checks need at least 3 stations.")
-    conf=st.selectbox("Confidence level",[.90,.95,.99],index=1,format_func=lambda x:f"{x:.0%}",key="g3_conf")
+    conf=saved_choice(st.selectbox, "Confidence level",[.90,.95,.99],index=1,format_func=lambda x:f"{x:.0%}",key="g3_conf")
     fixed={}; control_error=""
     try: fixed=fixed_controls(con_table,active,con_mode)
     except Exception as e: control_error=str(e);st.warning(control_error)
@@ -499,7 +505,6 @@ def _render_gnss_workflow(observer="",report_context=None):
     adj_sig=digest(source_sig,active.to_csv(index=False),con_table.to_csv(index=False),con_mode,conf,frame,run_min,run_max,sizes)
     confirmed=st.checkbox("I confirmed the selected controls are independently known marker coordinates, datum and covariance assumptions.",key="g3_confirm_"+adj_sig[:16])
     if st.button("Run 3D least-squares adjustment",key="g3_adjust",type="primary",disabled=not confirmed or bool(control_error)):
-        st.session_state.pop("g3_adjusted",None)
         try:
             res=adjust_3d_network(active,fixed,conf)
             checks=None
@@ -517,6 +522,7 @@ def _render_gnss_workflow(observer="",report_context=None):
             st.session_state["g3_adjusted"]=(adj_sig,res,checks,art)
         except Exception as e: st.error(f"Adjustment failed: {e}")
     if st.session_state.get("g3_adjusted",(None,))[0]!=adj_sig:return
+    report_context["adjustment_shown"] = True
     _,r,checks,art=st.session_state["g3_adjusted"];s=r["stats"]
     st.subheader("6. Adjusted network and reports")
     has_processing=bool(processing_report)
@@ -564,8 +570,15 @@ def render_gnss(observer=""):
     """Keep the most recent completed processing export accessible even when
     input widgets change, uploads are cleared or a different mode is selected."""
     st.header("3D GNSS Network")
+    clear_controls("gnss")
+    if st.button("Clear baseline processing results (keep uploaded RINEX and settings)", key="_g3_clear_processing"):
+        discard_job(st.session_state.get("g3_sid"))
+        forget("g3_sid", "g3_processed", "g3_last_processing_report", "g3_adjusted")
+        from workspace_state import checkpoint
+        checkpoint()
+        st.rerun()
     previous_report_slot=st.empty()
-    context={"shown":False}
+    context={"shown":False,"adjustment_shown":False}
     try:
         _render_gnss_workflow(observer,context)
     finally:
@@ -573,3 +586,13 @@ def render_gnss(observer=""):
         if report and not context["shown"]:
             with previous_report_slot.container():
                 processing_downloads(report,last=True)
+
+        saved = st.session_state.get("g3_adjusted")
+        if saved and not context["adjustment_shown"]:
+            _, result, checks, art = saved
+            st.subheader("Last completed 3D adjustment")
+            st.info("Saved result; it may not match the current inputs. Run adjustment again for changed inputs.")
+            st.dataframe(result["stations"], hide_index=True, use_container_width=True)
+            if "zip" in art["files"]:
+                st.download_button("Download saved 3D adjustment (ZIP)", art["files"]["zip"],
+                                   "GEOADJUST_3D_results.zip", mime="application/zip", key="g3_saved_adjustment_zip")
