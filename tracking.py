@@ -6,6 +6,7 @@ import os
 from datetime import datetime
 from flask import Blueprint, render_template, request, jsonify, make_response
 from flask_socketio import emit, join_room, leave_room
+from portal_auth import authenticate_room, registered_revision
 
 tracking_bp = Blueprint('tracking', __name__, template_folder='templates')
 
@@ -19,7 +20,11 @@ def load_rooms():
     if os.path.exists(rooms_file):
         try:
             with open(rooms_file, 'r') as f:
-                return json.load(f)
+                rooms = json.load(f)
+                for room in rooms.values():
+                    room.pop('password', None)
+                    room['members'] = {}
+                return rooms
         except:
             return {}
     return {}
@@ -50,19 +55,24 @@ def init_socket_events(socketio):
             emit('error_response', {'message': 'Room ID, Password, and Role are required.'})
             return
 
-        # Initialize room if it doesn't exist
-        if room_id not in ROOMS:
+        room_id = str(room_id).strip()
+        credential = authenticate_room(room_id, password)
+        if credential is None:
+            emit('error_response', {'message': 'Access denied. Invalid, unregistered or disabled room.'})
+            return
+
+        previous = ROOMS.get(room_id)
+        if previous is None or previous.get('credential_revision') != credential:
+            if previous:
+                # Revoke old sockets and do not expose history under changed credentials.
+                for sid in list(previous.get('members', {})):
+                    socketio.server.disconnect(sid, namespace='/')
             ROOMS[room_id] = {
-                'password': password,
+                'credential_revision': credential,
                 'chat': [],
                 'locations': [],
                 'members': {}
             }
-        else:
-            # Validate password for existing room
-            if ROOMS[room_id]['password'] != password:
-                emit('error_response', {'message': 'Incorrect room password.'})
-                return
 
         join_room(room_id)
         ROOMS[room_id]['members'][request.sid] = {
@@ -98,6 +108,9 @@ def init_socket_events(socketio):
         message = data.get('message')
 
         if room_id in ROOMS and request.sid in ROOMS[room_id]['members']:
+            if not registered_revision(room_id) or ROOMS[room_id].get('credential_revision') != registered_revision(room_id):
+                socketio.server.disconnect(request.sid, namespace='/')
+                return
             user_info = ROOMS[room_id]['members'][request.sid]
             msg_data = {
                 'sender': user_info['username'],
@@ -116,6 +129,9 @@ def init_socket_events(socketio):
         lng = data.get('lng')
 
         if room_id in ROOMS and request.sid in ROOMS[room_id]['members']:
+            if not registered_revision(room_id) or ROOMS[room_id].get('credential_revision') != registered_revision(room_id):
+                socketio.server.disconnect(request.sid, namespace='/')
+                return
             user_info = ROOMS[room_id]['members'][request.sid]
             
             # Only Site Surveyors push location records
@@ -171,7 +187,7 @@ def download_locations(room_id):
     if role != 'Control Center':
         return jsonify({'error': 'Unauthorized access. Only Control Center can download records.'}), 403
 
-    if room_id not in ROOMS or ROOMS[room_id]['password'] != req_password:
+    if room_id not in ROOMS or not authenticate_room(room_id, req_password) or ROOMS[room_id].get('credential_revision') != registered_revision(room_id):
         return jsonify({'error': 'Invalid Room ID or Password.'}), 400
 
     locations = ROOMS[room_id]['locations']
@@ -198,7 +214,7 @@ def download_chat(room_id):
     if role != 'Control Center':
         return jsonify({'error': 'Unauthorized access. Only Control Center can download records.'}), 403
 
-    if room_id not in ROOMS or ROOMS[room_id]['password'] != req_password:
+    if room_id not in ROOMS or not authenticate_room(room_id, req_password) or ROOMS[room_id].get('credential_revision') != registered_revision(room_id):
         return jsonify({'error': 'Invalid Room ID or Password.'}), 400
 
     chat_history = ROOMS[room_id]['chat']
@@ -220,8 +236,7 @@ def download_chat(room_id):
 def list_rooms():
     """API endpoint to list all active rooms"""
     return jsonify({
-        'rooms': list(ROOMS.keys()),
-        'count': len(ROOMS)
+        'count': sum(1 for room_id,room in ROOMS.items() if room.get('credential_revision') == registered_revision(room_id) and registered_revision(room_id))
     })
 
 
