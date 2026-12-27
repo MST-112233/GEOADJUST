@@ -138,8 +138,8 @@ def adjust_1d_network(
 
     if (df[from_col] == df[to_col]).any() or not np.isfinite(df[obs_dh_col]).all():
         raise ValueError("Invalid height difference or identical From/To stations.")
-    if effective_weight_mode == "distance" and (not math.isfinite(instrument_std) or instrument_std <= 0):
-        raise ValueError("Instrument precision must be positive and finite.")
+    if effective_weight_mode == "distance" and (instrument_std is None or not math.isfinite(instrument_std) or instrument_std <= 0):
+        raise ValueError("Enter the instrument standard error for distance-based weighting (positive m/√km).")
     if effective_weight_mode == "std_col":
         stds = pd.to_numeric(df[std_col], errors="coerce")
         if not (np.isfinite(stds).all() and (stds > 0).all()):
