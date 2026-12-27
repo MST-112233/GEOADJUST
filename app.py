@@ -13,7 +13,9 @@ import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
 from streamlit_js_eval import get_geolocation, streamlit_js_eval
-from gnss_ui import render_gnss
+from gnss_ui import render_gnss, discard_job
+from portal_auth import authenticate_room, session_authorized
+from input_fields import complete, number_example
 from workspace_state import (registries, current, recover, checkpoint, purge_expired, new_workspace,
                              logout, clear_local, clear_controls, forget, clear_module, saved_uploader, saved_editor, saved_choice, DISCLAIMER, now)
 
@@ -179,8 +181,8 @@ def lev_weight_settings(key):
     mode = saved_choice(st.selectbox, "Weighting Method", ["auto", "equal", "distance", "setup"], format_func=lambda x: {"auto": "Auto (SD, then distance if complete, otherwise equal)", "equal": "Equal Weighting (Without Distance)", "distance": "Distance-Based Weighting", "setup": "Number of Setups-Based Weighting"}[x], key=key+"_mode")
     test = st.checkbox("Enable Chi-Square Test (5%)", value=False, key=key+"_test")
     specify = st.checkbox("Specify a priori precision for equal/setup weighting", value=False, key=key+"_spec") if mode in ("auto", "equal", "setup") else False
-    sd = st.number_input("A priori SD per observation/setup (mm)", min_value=0.0001, value=2.0, key=key+"_sd") if specify else None
-    st.caption("Without a priori precision, equal/setup weighting estimates precision from redundant observations; Chi-Square is not evaluated.")
+    sd = number_example(st.number_input, "A priori SD per observation/setup (mm)", 2.0, min_value=0.0001, key=key+"_sd") if specify else None
+    st.caption("Without a priori precision, equal/setup weighting estimates precision from redundant observations; Chi-Square is not evaluated. Enter actual instrument standard error for distance-based weighting.")
     return dict(weight_mode=mode, setup_std_mm=sd, enable_chi2=test)
 
 def lev_fmt(value, digits=3):
@@ -224,9 +226,9 @@ def beta_popup():
         st.session_state["_beta_accepted"] = True
         st.rerun()
 
-if st.session_state.get("app_auth", {}).get("logged_in") and current() is None:
+if st.session_state.get("app_auth", {}).get("logged_in") and (current() is None or not session_authorized(st.session_state["app_auth"])):
     clear_local()
-    st.warning("This session expired or was opened in another browser. Please log in again.")
+    st.warning("This session expired, was revoked, or was opened in another browser. Please log in again.")
 
 if not st.session_state.get("app_auth", {}).get("logged_in"):
     st.markdown("<h1 class='main-title'>🌐 GEOADJUST</h1>", unsafe_allow_html=True)
@@ -244,9 +246,9 @@ if not st.session_state.get("app_auth", {}).get("logged_in"):
         st.subheader("🔐 Portal Login")
         st.caption("Use the same Username, Room ID and Password to recover your project within two hours. Only submitted inputs are saved.")
         with st.form("portal_login_form"):
-            input_username = st.text_input("👤 Username")
-            input_room = st.text_input("🏠 Room ID")
-            input_pass = st.text_input("🔑 Password", type="password")
+            input_username = st.text_input("👤 Username", placeholder="e.g. Surveyor01")
+            input_room = st.text_input("🏠 Room ID", placeholder="Registered room ID")
+            input_pass = st.text_input("🔑 Password", type="password", placeholder="Registered room password")
             submit_portal = st.form_submit_button("🚀 Enter GEOADJUST", use_container_width=True, type="primary",
                                                   disabled=not st.session_state.get("_beta_accepted", False))
             if submit_portal:
@@ -254,13 +256,21 @@ if not st.session_state.get("app_auth", {}).get("logged_in"):
                     st.error("Please fill in Username, Room ID, and Password.")
                 else:
                     room_key, user_key = input_room.strip(), input_username.strip()
+                    credential_revision = authenticate_room(room_key, input_pass)
+                    if credential_revision is None:
+                        st.error("Access denied. Room ID or password is invalid, unregistered or disabled.")
+                        st.stop()
                     with REGISTRY_LOCK:
                         room = APP_REGISTRY.get(room_key)
-                        if room is not None and room["password"] != input_pass:
-                            st.error("Incorrect password for this active room!")
-                            st.stop()
+                        if room is not None and room.get("credential_revision") != credential_revision:
+                            # A password change starts a new security boundary.
+                            for previous in room["users"].values():
+                                discard_job(previous["state"].get("g3_sid"))
+                            APP_REGISTRY.pop(room_key, None)
+                            GLOBAL_ROOMS_REGISTRY.pop(room_key, None)
+                            room = None
                         if room is None:
-                            room = APP_REGISTRY[room_key] = {"password": input_pass, "users": {}}
+                            room = APP_REGISTRY[room_key] = {"credential_revision": credential_revision, "users": {}}
                         if user_key not in room["users"]:
                             room["users"][user_key] = new_workspace()
                         slot = room["users"][user_key]
@@ -270,7 +280,7 @@ if not st.session_state.get("app_auth", {}).get("logged_in"):
                         token = slot["token"]
                     clear_local()
                     st.session_state["app_auth"] = {"logged_in": True, "username": user_key,
-                                                    "room_id": room_key, "password": input_pass, "token": token}
+                                                    "room_id": room_key, "credential_revision": credential_revision, "token": token}
                     st.rerun()
     st.stop()
 
@@ -769,7 +779,7 @@ def datum_history(saved):
 
 @st.fragment(run_every=10)
 def render_tracking():
-    if current() is None:
+    if current() is None or not session_authorized(st.session_state.get("app_auth", {})):
         st.rerun()
     try:
         st.header("📍 Real-Time Tracking & Room Collaboration")
@@ -787,9 +797,9 @@ def render_tracking():
         if "_map_base_room" not in st.session_state:
             st.session_state["_map_base_room"] = None
         if current_room not in GLOBAL_ROOMS_REGISTRY:
-            GLOBAL_ROOMS_REGISTRY[current_room] = {"password": auth["password"], "members": {}, "locations": {}, "unified_log": [], "tracks": {}}
+            GLOBAL_ROOMS_REGISTRY[current_room] = {"credential_revision": auth["credential_revision"], "members": {}, "locations": {}, "unified_log": [], "tracks": {}}
         room_data = GLOBAL_ROOMS_REGISTRY[current_room]
-        if room_data["password"] != auth["password"]:
+        if room_data.get("credential_revision") != auth["credential_revision"]:
             st.error("Tracking room password mismatch. Please log out and rejoin.")
             return
         if user_id not in room_data["members"]:
@@ -976,7 +986,7 @@ def render_tracking():
         with col_chat:
             st.subheader("💬 Room Chat")
             with st.form("send_chat_form", clear_on_submit=True):
-                chat_msg = st.text_input("Message:")
+                chat_msg = st.text_input("Message:", placeholder="Type a message…")
                 btn_send = st.form_submit_button("Send", use_container_width=True)
 
                 if btn_send and chat_msg.strip():
@@ -1026,12 +1036,12 @@ try:
 
         if "proj_meta" not in st.session_state:
             st.session_state["proj_meta"] = {
-                "name": "Jalan Contoh 2025",
-                "date": datetime.now().date(),
-                "instrument": "Leica NA320",
-                "observer": auth["username"],
-                "bm_name": "BM1",
-                "bm_height": 100.0000
+                "name": "",
+                "date": None,
+                "instrument": "",
+                "observer": "",
+                "bm_name": "",
+                "bm_height": None
             }
 
         input_method = saved_choice(st.radio, 
@@ -1120,23 +1130,23 @@ try:
             meta = st.session_state["proj_meta"]
             col_m1, col_m2, col_m3, col_m4 = st.columns(4)
             with col_m1:
-                upl_proj_name = st.text_input("Project Name", value=meta["name"], key="1d_upl_pname")
+                upl_proj_name = st.text_input("Project Name", value=meta["name"], placeholder="e.g. Levelling Survey", key="1d_upl_pname")
             with col_m2:
                 upl_proj_date = st.date_input("Date", value=meta["date"], key="1d_upl_pdate")
             with col_m3:
-                upl_proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="1d_upl_pinst")
+                upl_proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], placeholder="e.g. Leica NA320", key="1d_upl_pinst")
             with col_m4:
-                upl_proj_obs = st.text_input("Observer", value=meta["observer"], key="1d_upl_pobs")
+                upl_proj_obs = st.text_input("Observer", value=meta["observer"], placeholder="e.g. Observer name", key="1d_upl_pobs")
 
             col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
             with col_cfg1:
-                bm_name = st.text_input("Fixed Benchmark Station Name", value=meta.get("bm_name", "BM1"), key="1d_bm_name_upl")
+                bm_name = st.text_input("Fixed Benchmark Station Name", value=meta.get("bm_name", ""), placeholder="e.g. BM1", key="1d_bm_name_upl")
                 has_header = st.checkbox("File contains a header row", value=True, key="1d_header")
             with col_cfg2:
-                bm_height = st.number_input("Benchmark Known RL (m)", value=float(meta.get("bm_height", 100.0000)), step=0.0001, format="%.4f", key="1d_bm_height_upl")
-                instrument_std_1d = st.number_input("Instrument Std Error (m/√km)", value=0.003, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/√km. Used to compute observation weights: StdErr = C × √(D_km)")
+                bm_height = number_example(st.number_input, "Benchmark Known RL (m)", 100.0000, step=0.0001, format="%.4f", key="1d_bm_height_upl")
+                instrument_std_1d = number_example(st.number_input, "Instrument Std Error (m/√km)", 0.003, min_value=0.000001, step=0.001, format="%.4f", key="1d_inst_std_upl", help="StarNet default: 0.003 m/√km. Used to compute observation weights: StdErr = C × √(D_km)")
             with col_cfg3:
-                custom_filename = st.text_input("Output Filename Base", value=f"1D_Report_{upl_proj_name.replace(' ', '_')}", key="1d_out_name_upl")
+                custom_filename = st.text_input("Output Filename Base", value="", placeholder="e.g. 1D_Adjustment_Report", key="1d_out_name_upl")
 
             upl_weights = lev_weight_settings("upl_weights")
             four_col_format = saved_choice(st.radio, "Four-column layout (headerless or unrecognized headers)", ["BS/FS", "dH + Distance"], horizontal=True, key="lev_four_cols")
@@ -1179,20 +1189,23 @@ try:
                 st.subheader("Step 1: Project Information & Benchmark Setup")
                 meta = st.session_state["proj_meta"]
                 
-                p_name = st.text_input("Project Name", value=meta["name"], key="w_pname")
+                p_name = st.text_input("Project Name", value=meta["name"], placeholder="e.g. Levelling Survey", key="w_pname")
                 p_date = st.date_input("Date", value=meta["date"], key="w_pdate")
-                p_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="w_pinst")
-                p_obs = st.text_input("Observer", value=meta["observer"], key="w_pobs")
-                p_inst_std = st.number_input("Instrument Std Error (m/√km)", value=meta.get("instrument_std", 0.003), step=0.001, format="%.4f", key="w_inst_std", help="StarNet default: 0.003 m/√km")
+                p_inst = st.text_input("Name of Instrument", value=meta["instrument"], placeholder="e.g. Leica NA320", key="w_pinst")
+                p_obs = st.text_input("Observer", value=meta["observer"], placeholder="e.g. Observer name", key="w_pobs")
+                p_inst_std = number_example(st.number_input, "Instrument Std Error (m/√km)", 0.003, min_value=0.000001, step=0.001, format="%.4f", key="w_inst_std", help="StarNet default: 0.003 m/√km")
                 
                 manual_weights = lev_weight_settings("manual_weights")
                 col_b1, col_b2 = st.columns(2)
                 with col_b1:
-                    p_bm_name = st.text_input("Fixed Benchmark Station Name", value=meta["bm_name"], key="w_bm_name")
+                    p_bm_name = st.text_input("Fixed Benchmark Station Name", value=meta["bm_name"], placeholder="e.g. BM1", key="w_bm_name")
                 with col_b2:
-                    p_bm_height = st.number_input("Benchmark Known RL (m)", value=meta["bm_height"], format="%.4f", key="w_bm_height")
+                    p_bm_height = st.number_input("Benchmark Known RL (m)", value=meta.get("bm_height"), step=0.0001, placeholder="e.g. 100.0000", format="%.4f", key="w_bm_height")
 
-                if st.button("Next ➔ Enter Observations", type="primary", use_container_width=True):
+                if st.button("Next ➔ Enter Observations", type="primary", use_container_width=True,
+                             disabled=not complete(p_bm_name, p_bm_height) or
+                             (manual_weights["weight_mode"] in ("auto","equal","setup") and st.session_state.get("manual_weights_spec", False) and manual_weights["setup_std_mm"] is None)):
+                    # No placeholder is a benchmark value.
                     st.session_state["proj_meta"] = {
                         "name": p_name, "date": p_date, "instrument": p_inst,
                         "observer": p_obs, "bm_name": p_bm_name, "bm_height": p_bm_height,
@@ -1240,7 +1253,7 @@ try:
                 with st.form("obs_form"):
                     col_o1, col_o2 = st.columns(2)
                     with col_o1:
-                        from_stn = st.text_input("From Station (e.g. BM1)", key="lev_draft_from")
+                        from_stn = st.text_input("From Station", key="lev_draft_from", placeholder="e.g. BM1")
                         if use_bs_fs:
                             bs_text = st.text_input("Backsight (BS) value (m)", key="lev_draft_bs", placeholder="e.g. 1.5230")
                         else:
@@ -1412,9 +1425,9 @@ try:
                 with col_w_comp:
                     if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True):
                         try:
-                            res = adjust_1d_network(df_input, meta["bm_name"], meta["bm_height"], instrument_std=meta.get("instrument_std", 0.003), **meta.get("weight_settings", {}))
+                            res = adjust_1d_network(df_input, meta["bm_name"], meta["bm_height"], instrument_std=meta.get("instrument_std"), **meta.get("weight_settings", {}))
                             st.session_state["results_1d"] = res
-                            st.session_state["custom_filename_1d"] = f"1D_Report_{meta['name'].replace(' ', '_')}"
+                            st.session_state["custom_filename_1d"] = f"1D_Report_{meta['name'].replace(' ', '_')}" if meta["name"].strip() else "1D_Adjustment_Report"
                             st.session_state["result_meta_1d"] = dict(st.session_state["proj_meta"])
                             st.success("Adjustment Complete!")
                             st.rerun()
@@ -1422,19 +1435,21 @@ try:
                             st.error(f"Adjustment error: {e}")
 
         if input_method == "📁 Upload CSV / Excel File" and df_input is not None:
-            bm_name = st.session_state.get("1d_bm_name_upl", "BM1")
-            bm_height = st.session_state.get("1d_bm_height_upl", 100.0)
-            instrument_std_1d = st.session_state.get("1d_inst_std_upl", 0.003)
-            custom_filename = st.session_state.get("1d_out_name_upl", "1D_Adjustment_Report")
+            bm_name = st.session_state.get("1d_bm_name_upl", "")
+            bm_height = st.session_state.get("1d_bm_height_upl")
+            instrument_std_1d = st.session_state.get("1d_inst_std_upl")
+            custom_filename = st.session_state.get("1d_out_name_upl") or "1D_Adjustment_Report"
 
-            if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True):
+            if st.button("🚀 Run 1D Adjustment", type="primary", use_container_width=True,
+                         disabled=not complete(bm_name, bm_height) or
+                         (upl_weights["weight_mode"] in ("auto","equal","setup") and st.session_state.get("upl_weights_spec",False) and upl_weights["setup_std_mm"] is None)):
                 with st.spinner("Computing Least Squares Adjustment..."):
                     try:
                         st.session_state["proj_meta"] = {
-                            "name": st.session_state.get("1d_upl_pname", "Jalan Contoh 2025"),
-                            "date": st.session_state.get("1d_upl_pdate", datetime.now().date()),
-                            "instrument": st.session_state.get("1d_upl_pinst", "Leica NA320"),
-                            "observer": st.session_state.get("1d_upl_pobs", auth["username"]),
+                            "name": st.session_state.get("1d_upl_pname", ""),
+                            "date": st.session_state.get("1d_upl_pdate"),
+                            "instrument": st.session_state.get("1d_upl_pinst", ""),
+                            "observer": st.session_state.get("1d_upl_pobs", ""),
                             "bm_name": bm_name,
                             "bm_height": bm_height,
                             "instrument_std": instrument_std_1d,
@@ -1450,8 +1465,8 @@ try:
         if "results_1d" in st.session_state:
             res = st.session_state["results_1d"]
             meta = st.session_state.get("result_meta_1d", {
-                "name": "Jalan Contoh 2025", "date": datetime.now().date(),
-                "instrument": "Leica NA320", "observer": auth["username"]
+                "name": "", "date": None,
+                "instrument": "", "observer": ""
             })
 
             # Ensure STAR*NET Error Factor bounds format even on cached session results
@@ -1725,6 +1740,7 @@ try:
     with tab4:
         st.header("🧭 Geodetic Datum Transformation & Map Projection")
         clear_controls("datum")
+        st.caption("Enter actual coordinate values. Grey examples are placeholders; calculate buttons activate after required fields are entered.")
 
         mode = saved_choice(st.radio, 
             "Select Operation Mode:",
@@ -1762,25 +1778,25 @@ try:
                 if coord_fmt_3d == "Deg / Min / Sec (DMS)":
                     with col_in1:
                         st.markdown("**Latitude**")
-                        d_lat = st.number_input("Deg", value=1, key="trans_d_lat")
-                        m_lat = st.number_input("Min", value=29, key="trans_m_lat")
-                        s_lat = st.number_input("Sec", value=0.0, format="%.4f", key="trans_s_lat")
+                        d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="trans_d_lat")
+                        m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="trans_m_lat")
+                        s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="trans_s_lat")
                     with col_in2:
                         st.markdown("**Longitude**")
-                        d_lon = st.number_input("Deg", value=103, key="trans_d_lon")
-                        m_lon = st.number_input("Min", value=45, key="trans_m_lon")
-                        s_lon = st.number_input("Sec", value=0.0, format="%.4f", key="trans_s_lon")
+                        d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="trans_d_lon")
+                        m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="trans_m_lon")
+                        s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="trans_s_lon")
                 else:
                     with col_in1:
-                        lat_dd_in = st.number_input("Latitude (Decimal Degrees)", value=1.4833333, format="%.5f", key="trans_dd_lat")
+                        lat_dd_in = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="trans_dd_lat")
                     with col_in2:
-                        lon_dd_in = st.number_input("Longitude (Decimal Degrees)", value=103.7500000, format="%.5f", key="trans_dd_lon")
+                        lon_dd_in = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="trans_dd_lon")
 
                 with col_in3:
-                    h_in = st.number_input("Ellipsoidal Height (m)", value=10.000, format="%.3f", key="trans_h_in")
-                    stn_name = st.text_input("Station Name", value="STN01", key="trans_stn_name")
+                    h_in = number_example(st.number_input, "Ellipsoidal Height (m)", 10.000, format="%.3f", key="trans_h_in")
+                    stn_name = st.text_input("Station Name", value="", placeholder="e.g. STN01", key="trans_stn_name")
 
-                if st.button("⚡ Calculate & Add Result", type="primary", use_container_width=True, key="btn_transform"):
+                if st.button("⚡ Calculate & Add Result", type="primary", use_container_width=True, key="btn_transform", disabled=not complete(stn_name,h_in, *( (d_lat,m_lat,s_lat,d_lon,m_lon,s_lon) if coord_fmt_3d == "Deg / Min / Sec (DMS)" else (lat_dd_in,lon_dd_in) ))):
                     if coord_fmt_3d == "Deg / Min / Sec (DMS)":
                         lat_in = dt.dms_to_deg(d_lat, m_lat, s_lat)
                         lon_in = dt.dms_to_deg(d_lon, m_lon, s_lon)
@@ -1907,7 +1923,7 @@ try:
             if proc_type_proj == "Single Point":
                 st.markdown("---")
                 st.subheader("📍 Single Point Map Projection Transformation")
-                stn_name_proj = st.text_input("Station Name", value="STN_PROJ_01", key="stn_name_proj")
+                stn_name_proj = st.text_input("Station Name", value="", placeholder="e.g. STN_PROJ_01", key="stn_name_proj")
                 
                 is_forward = from_name in ["GDM2000", "BT68"]
 
@@ -1918,27 +1934,27 @@ try:
                     if coord_fmt_p == "DMS String":
                         with col_i1:
                             st.markdown("**Latitude**")
-                            p_d_lat = st.number_input("Deg", value=1, key="p_d_lat")
-                            p_m_lat = st.number_input("Min", value=29, key="p_m_lat")
-                            p_s_lat = st.number_input("Sec", value=0.0, format="%.4f", key="p_s_lat")
+                            p_d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="p_d_lat")
+                            p_m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="p_m_lat")
+                            p_s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="p_s_lat")
                         with col_i2:
                             st.markdown("**Longitude**")
-                            p_d_lon = st.number_input("Deg", value=103, key="p_d_lon")
-                            p_m_lon = st.number_input("Min", value=45, key="p_m_lon")
-                            p_s_lon = st.number_input("Sec", value=0.0, format="%.4f", key="p_s_lon")
+                            p_d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="p_d_lon")
+                            p_m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="p_m_lon")
+                            p_s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="p_s_lon")
                     else:
                         with col_i1:
-                            p_dd_lat = st.number_input("Latitude (Decimal Degrees)", value=1.4833333, format="%.5f", key="p_dd_lat")
+                            p_dd_lat = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="p_dd_lat")
                         with col_i2:
-                            p_dd_lon = st.number_input("Longitude (Decimal Degrees)", value=103.7500000, format="%.5f", key="p_dd_lon")
+                            p_dd_lon = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="p_dd_lon")
                 else:
                     col_i1, col_i2 = st.columns(2)
                     with col_i1:
-                        in_easting = st.number_input("Easting (m)", value=800000.000, format="%.3f", key="p_in_east")
+                        in_easting = number_example(st.number_input, "Easting (m)", 800000.000, format="%.3f", key="p_in_east")
                     with col_i2:
-                        in_northing = st.number_input("Northing (m)", value=300000.000, format="%.3f", key="p_in_north")
+                        in_northing = number_example(st.number_input, "Northing (m)", 300000.000, format="%.3f", key="p_in_north")
 
-                if st.button("🚀 Calculate & Add Projection", type="primary", use_container_width=True, key="btn_calc_proj"):
+                if st.button("🚀 Calculate & Add Projection", type="primary", use_container_width=True, key="btn_calc_proj", disabled=not complete(stn_name_proj, *(( (p_d_lat,p_m_lat,p_s_lat,p_d_lon,p_m_lon,p_s_lon) if coord_fmt_p == "DMS String" else (p_dd_lat,p_dd_lon) ) if is_forward else (in_easting,in_northing)))):
                     if is_forward:
                         lat_val = dt.dms_to_deg(p_d_lat, p_m_lat, p_s_lat) if coord_fmt_p == "DMS String" else p_dd_lat
                         lon_val = dt.dms_to_deg(p_d_lon, p_m_lon, p_s_lon) if coord_fmt_p == "DMS String" else p_dd_lon
@@ -2046,7 +2062,7 @@ try:
             proc_type_tools = saved_choice(st.radio, "Processing Type:", ["Single Point", "Batch File Processing"], horizontal=True, key="proc_type_tools")
 
             if proc_type_tools == "Single Point":
-                stn_name_tools = st.text_input("Station Name", value="STN_TOOL_01", key="stn_name_tools")
+                stn_name_tools = st.text_input("Station Name", value="", placeholder="e.g. STN_TOOL_01", key="stn_name_tools")
                 
                 if tool_choice == "Geographical to Cartesian":
                     coord_fmt_tools = saved_choice(st.radio, "Coordinate Input Format:", ["DMS String", "Decimal Degrees (DD)"], horizontal=True, key="tools_coord_fmt")
@@ -2055,24 +2071,24 @@ try:
                     if coord_fmt_tools == "DMS String":
                         with col_g1:
                             st.markdown("**Latitude**")
-                            g_d_lat = st.number_input("Deg", value=1, key="g_d_lat")
-                            g_m_lat = st.number_input("Min", value=29, key="g_m_lat")
-                            g_s_lat = st.number_input("Sec", value=0.0, format="%.4f", key="g_s_lat")
+                            g_d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="g_d_lat")
+                            g_m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="g_m_lat")
+                            g_s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="g_s_lat")
                         with col_g2:
                             st.markdown("**Longitude**")
-                            g_d_lon = st.number_input("Deg", value=103, key="g_d_lon")
-                            g_m_lon = st.number_input("Min", value=45, key="g_m_lon")
-                            g_s_lon = st.number_input("Sec", value=0.0, format="%.4f", key="g_s_lon")
+                            g_d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="g_d_lon")
+                            g_m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="g_m_lon")
+                            g_s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="g_s_lon")
                     else:
                         with col_g1:
-                            g_dd_lat = st.number_input("Latitude (Decimal Degrees)", value=1.4833333, format="%.5f", key="g_dd_lat")
+                            g_dd_lat = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="g_dd_lat")
                         with col_g2:
-                            g_dd_lon = st.number_input("Longitude (Decimal Degrees)", value=103.7500000, format="%.5f", key="g_dd_lon")
+                            g_dd_lon = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="g_dd_lon")
 
                     with col_g3:
-                        g_h = st.number_input("Ellipsoidal Height (m)", value=10.0, format="%.3f", key="g_h")
+                        g_h = number_example(st.number_input, "Ellipsoidal Height (m)", 10.0, format="%.3f", key="g_h")
 
-                    if st.button("⚙️ Compute & Add Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart"):
+                    if st.button("⚙️ Compute & Add Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart", disabled=not complete(stn_name_tools,g_h,*((g_d_lat,g_m_lat,g_s_lat,g_d_lon,g_m_lon,g_s_lon) if coord_fmt_tools == "DMS String" else (g_dd_lat,g_dd_lon)))):
                         lat_val = dt.dms_to_deg(g_d_lat, g_m_lat, g_s_lat) if coord_fmt_tools == "DMS String" else g_dd_lat
                         lon_val = dt.dms_to_deg(g_d_lon, g_m_lon, g_s_lon) if coord_fmt_tools == "DMS String" else g_dd_lon
                         
@@ -2094,13 +2110,13 @@ try:
                 else:
                     col_c1, col_c2, col_c3 = st.columns(3)
                     with col_c1:
-                        in_X = st.number_input("X (meters)", value=-1468840.4040, format="%.4f", key="in_x")
+                        in_X = number_example(st.number_input, "X (meters)", -1468840.4040, format="%.4f", key="in_x")
                     with col_c2:
-                        in_Y = st.number_input("Y (meters)", value=6203485.7950, format="%.4f", key="in_y")
+                        in_Y = number_example(st.number_input, "Y (meters)", 6203485.7950, format="%.4f", key="in_y")
                     with col_c3:
-                        in_Z = st.number_input("Z (meters)", value=200173.7140, format="%.4f", key="in_z")
+                        in_Z = number_example(st.number_input, "Z (meters)", 200173.7140, format="%.4f", key="in_z")
 
-                    if st.button("⚙️ Compute & Add Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo"):
+                    if st.button("⚙️ Compute & Add Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo", disabled=not complete(stn_name_tools,in_X,in_Y,in_Z)):
                         lat_deg, lon_deg, height = dt.cartesian_to_geo(in_X, in_Y, in_Z, ellipsoid_name)
 
                         st.success("Conversion Computed Successfully!")
