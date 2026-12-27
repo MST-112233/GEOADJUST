@@ -216,6 +216,55 @@ def processing_downloads(report,last=False,sig=""):
         st.dataframe(report["qc"].reindex(columns=["ID","Session","From","To","Result","Quality","Acceptance","Strategy","Ratio","Satellites","Interval (s)","Acceptance note","Reason"]),hide_index=True,use_container_width=True)
     return saved
 
+def direct_adjustment_downloads(art, key_prefix):
+    files = art["files"]
+    a,b = st.columns(2)
+    if "pdf" in files:
+        a.download_button("Download PDF report", files["pdf"], "GEOADJUST_3D_adjustment_report.pdf",
+                          mime="application/pdf", key=key_prefix+"_pdf", use_container_width=True)
+    if "csv" in files:
+        b.download_button("Download CSV results", files["csv"], "GEOADJUST_3D_results.csv",
+                          mime="text/csv", key=key_prefix+"_csv", use_container_width=True)
+    for kind, message in art.get("errors", {}).items():
+        st.warning(f"{kind.upper()} report: {message}")
+
+def imported_baseline_adjustment(df, source_sig, meta, context):
+    """One direct adjustment using every imported vector and explicit known controls."""
+    if df is None or df.empty:
+        return
+    st.caption(f"{len(df)} baseline vectors imported · {len(station_names(df))} stations")
+    st.dataframe(df, hide_index=True, use_container_width=True)
+    st.subheader("Known control coordinates")
+    st.caption("Tick each independently known station to hold fixed and enter latitude, longitude and ellipsoidal height. At least one fixed control is required in every connected component.")
+    names = station_names(df)
+    base = pd.DataFrame({"Station":names, "Fixed":False, "Latitude":"", "Longitude":"", "Height":np.nan})
+    table = saved_editor(st.data_editor, base, key="g3_direct_controls_"+digest(source_sig)[:16],
+                         hide_index=True, disabled=["Station"], use_container_width=True,
+                         column_config={**coordinate_columns(), "Fixed":st.column_config.CheckboxColumn("Known / fixed")})
+    conf = .95
+    fixed = {}
+    try:
+        controls = decimal_table(table)
+        fixed = fixed_controls(controls, df, "Fixed")
+    except Exception as exc:
+        st.info(str(exc))
+    sig = digest(source_sig, table.to_csv(index=False), meta, "direct_import_v2")
+    if st.button("Run adjustment", type="primary", key="g3_direct_run", disabled=not fixed):
+        try:
+            result = adjust_3d_network(df, fixed, conf, include_loops=False)
+            art = adjustment_artifacts({**meta, "Confidence":"95%", "Workflow":"All imported baseline vectors"},
+                                       result, df, controls, "Known controls", None, include_loops=False)
+            st.session_state["g3_adjusted"] = (sig, result, None, art)
+            st.success("Adjustment completed.")
+        except Exception as exc:
+            st.error(f"Adjustment failed: {exc}")
+    saved = st.session_state.get("g3_adjusted")
+    if saved and saved[0] == sig:
+        context["adjustment_shown"] = True
+        st.subheader("Adjustment report")
+        direct_adjustment_downloads(saved[3], "g3_direct_download")
+        st.dataframe(saved[1]["stations"], hide_index=True, use_container_width=True)
+
 def _render_gnss_workflow(observer="",report_context=None):
     a,b,c=st.columns(3)
     project=a.text_input("Project name","3D GNSS Control Network",key="g3_project")
@@ -242,8 +291,16 @@ def _render_gnss_workflow(observer="",report_context=None):
                 if header and "ID" in imported: df["ID"]=imported["ID"].astype(str)
                 source_sig=digest(raw,header,direction)
             except Exception as e: st.error(str(e))
+        imported_baseline_adjustment(df, source_sig, meta, report_context)
+        return
     else:
         st.subheader("1. Import GNSS observations")
+        if st.button("Clear baseline processing results (keep uploaded RINEX and settings)", key="_g3_clear_processing"):
+            discard_job(st.session_state.get("g3_sid"))
+            forget("g3_sid", "g3_processed", "g3_last_processing_report", "g3_adjusted")
+            from workspace_state import checkpoint
+            checkpoint()
+            st.rerun()
         if not executable(): st.warning("RTKLIB rnx2rtkp not installed on server. CSV / Excel adjustment still works.")
         a,b=st.columns(2)
         obs=saved_uploader(a.file_uploader, "RINEX observation files (2–20)",accept_multiple_files=True,key="g3_obs")
@@ -571,19 +628,13 @@ def render_gnss(observer=""):
     input widgets change, uploads are cleared or a different mode is selected."""
     st.header("3D GNSS Network")
     clear_controls("gnss")
-    if st.button("Clear baseline processing results (keep uploaded RINEX and settings)", key="_g3_clear_processing"):
-        discard_job(st.session_state.get("g3_sid"))
-        forget("g3_sid", "g3_processed", "g3_last_processing_report", "g3_adjusted")
-        from workspace_state import checkpoint
-        checkpoint()
-        st.rerun()
     previous_report_slot=st.empty()
     context={"shown":False,"adjustment_shown":False}
     try:
         _render_gnss_workflow(observer,context)
     finally:
         report=st.session_state.get("g3_last_processing_report")
-        if report and not context["shown"]:
+        if report and not context["shown"] and str(st.session_state.get("g3_mode","")).startswith("Process"):
             with previous_report_slot.container():
                 processing_downloads(report,last=True)
 
@@ -593,6 +644,7 @@ def render_gnss(observer=""):
             st.subheader("Last completed 3D adjustment")
             st.info("Saved result; it may not match the current inputs. Run adjustment again for changed inputs.")
             st.dataframe(result["stations"], hide_index=True, use_container_width=True)
-            if "zip" in art["files"]:
+            direct_adjustment_downloads(art, "g3_saved_download")
+            if "zip" in art["files"] and str(st.session_state.get("g3_mode","")).startswith("Process"):
                 st.download_button("Download saved 3D adjustment (ZIP)", art["files"]["zip"],
                                    "GEOADJUST_3D_results.zip", mime="application/zip", key="g3_saved_adjustment_zip")
