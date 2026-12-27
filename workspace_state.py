@@ -39,10 +39,10 @@ def module_for(key):
     # Button/download widget state is transient and cannot be assigned back
     # through Streamlit's public session_state API.
     if key in {"tr2_run", "tr2_template", "tr2_pdf", "tr2_saved_pdf",
-               "g3_run", "g3_adjust", "g3_template", "g3_geo_template",
+               "g3_run", "g3_adjust", "g3_direct_run", "g3_template", "g3_geo_template",
                "g3_results_zip", "g3_saved_adjustment_zip"}:
         return None
-    if isinstance(key, str) and key.startswith("g3_report_zip"):
+    if isinstance(key, str) and key.startswith(("g3_report_zip", "g3_direct_download", "g3_saved_download")):
         return None
     for module, keys in RESULT_KEYS.items():
         if key in keys:
@@ -227,6 +227,8 @@ def saved_choice(widget, *args, key=None, **kwargs):
 
 
 def clear_module(module, records):
+    if module == "tracking":
+        return  # tracking records are not manually cleared in this release
     slot = current()
     if slot is None:
         return
@@ -259,6 +261,8 @@ def clear_module(module, records):
             st.session_state["tracking_outputs_hidden"] = True
 
 def clear_controls(module):
+    if module == "tracking":
+        return
     col1, col2 = st.columns(2)
     with col1:
         if st.button("🗑️ Clear records / input data", key="_clear_records_"+module,
