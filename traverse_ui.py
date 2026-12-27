@@ -345,10 +345,10 @@ def make_pdf(r, project_meta):
         adj_rows.append([
             Paragraph(html_escape(str(row['From'])), tbl_cell_style),
             Paragraph(html_escape(str(row['To'])), tbl_cell_style),
-            Paragraph(f"{float(row['Correction Dep. (m)']):.5f}", tbl_cell_style),
-            Paragraph(f"{float(row['Correction Lat. (m)']):.5f}", tbl_cell_style),
-            Paragraph(f"{float(row['Adj Depart (m)']):.4f}", tbl_cell_style),
-            Paragraph(f"{float(row['Adj Latitude (m)']):.4f}", tbl_cell_style),
+            Paragraph(f"{float(row['Correction Dep. (m)']):.3f}", tbl_cell_style),
+            Paragraph(f"{float(row['Correction Lat. (m)']):.3f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj Depart (m)']):.3f}", tbl_cell_style),
+            Paragraph(f"{float(row['Adj Latitude (m)']):.3f}", tbl_cell_style),
             Paragraph(html_escape(str(row['Adj Bearing (DDD.MMSS)'])), tbl_cell_style),
             Paragraph(f"{float(row['Adj Distance (m)']):.3f}", tbl_cell_style),
         ])
@@ -652,10 +652,10 @@ def _render_traverse():
                 "Distance (m)": st.column_config.NumberColumn("Distance (m)", format="%.3f"),
                 "Depart (m)": st.column_config.NumberColumn("Depart (m)", format="%.3f"),
                 "Latitude (m)": st.column_config.NumberColumn("Latitude (m)", format="%.3f"),
-                "Correction Dep. (m)": st.column_config.NumberColumn("Correction Dep. (m)", format="%.5f"),
-                "Correction Lat. (m)": st.column_config.NumberColumn("Correction Lat. (m)", format="%.5f"),
-                "Adj Depart (m)": st.column_config.NumberColumn("Adj Depart (m)", format="%.4f"),
-                "Adj Latitude (m)": st.column_config.NumberColumn("Adj Latitude (m)", format="%.4f"),
+                "Correction Dep. (m)": st.column_config.NumberColumn("Correction Dep. (m)", format="%.3f"),
+                "Correction Lat. (m)": st.column_config.NumberColumn("Correction Lat. (m)", format="%.3f"),
+                "Adj Depart (m)": st.column_config.NumberColumn("Adj Depart (m)", format="%.3f"),
+                "Adj Latitude (m)": st.column_config.NumberColumn("Adj Latitude (m)", format="%.3f"),
                 "Adj Distance (m)": st.column_config.NumberColumn("Adj Distance (m)", format="%.3f"),
             }
         )
