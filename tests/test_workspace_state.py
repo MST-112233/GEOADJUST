@@ -131,15 +131,15 @@ class WorkspaceTest(unittest.TestCase):
         self.assertNotIn("alice",self.rooms["r"]["users"])
         self.assertIn("bob",self.rooms["r"]["users"])
 
-    def test_tracking_clear_preserves_teammate(self):
+    def test_tracking_manual_clear_disabled(self):
         self.tracking["r"]={"tracks":{"alice":[1],"bob":[2]},"locations":{"alice":1,"bob":2},
           "unified_log":[{"User_ID":"alice"},{"User_ID":"bob"}],"members":{"alice":{},"bob":{}}}
         m.clear_module("tracking",False)
         self.assertEqual(self.tracking["r"]["tracks"]["alice"],[1])
         m.clear_module("tracking",True)
-        self.assertNotIn("alice",self.tracking["r"]["tracks"])
+        self.assertEqual(self.tracking["r"]["tracks"]["alice"],[1])
         self.assertEqual(self.tracking["r"]["tracks"]["bob"],[2])
-        self.assertEqual(self.tracking["r"]["unified_log"],[{"User_ID":"bob"}])
+        self.assertEqual(self.tracking["r"]["unified_log"],[{"User_ID":"alice"},{"User_ID":"bob"}])
 
 if __name__ == "__main__":
     unittest.main()
