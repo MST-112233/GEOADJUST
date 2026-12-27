@@ -1,3 +1,11 @@
 {
-  "rooms": {}
+  "rooms": {
+    "Room_TAN": {
+      "enabled": true,
+      "generation": "50ae785b2a3caa762a64c07dffc4bed1",
+      "iterations": 600000,
+      "password_hash": "332b15ad892e290d7b280e696310c684dc6f8bf0d104ba6007321092fdf79e52",
+      "salt": "655d049264785f522a3e987ef2b45761"
+    }
+  }
 }
