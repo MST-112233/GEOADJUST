@@ -754,7 +754,18 @@ def render_single_point_downloads(df_res, filename_prefix="Single_Point_Result",
 
 
 def save_datum(key, df, filename):
-    st.session_state.setdefault("gdts_results", {})[key] = (df.copy(), filename)
+    history = datum_history(st.session_state.get("gdts_results", []))
+    history.append({"operation": key, "output": df.copy(), "filename": filename,
+                    "time": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")})
+    st.session_state["gdts_results"] = history
+
+def datum_history(saved):
+    # Migrate the previous version's one-result-per-operation mapping.
+    if isinstance(saved, dict):
+        return [{"operation": k, "output": df, "filename": name, "time": "Previous run"}
+                for k, (df, name) in saved.items()]
+    return list(saved)
+
 
 @st.fragment(run_every=10)
 def render_tracking():
@@ -762,14 +773,6 @@ def render_tracking():
         st.rerun()
     try:
         st.header("📍 Real-Time Tracking & Room Collaboration")
-        clear_controls("tracking")
-        if st.session_state.get("tracking_outputs_hidden"):
-            st.info("Tracking is paused and output is cleared. Previously collected records remain available unless you cleared records.")
-            if st.button("Resume tracking / show outputs", key="_show_tracking"):
-                st.session_state["tracking_outputs_hidden"] = False
-                checkpoint()
-                st.rerun()
-            return
         current_room = auth["room_id"]
         user_id = auth["username"]
         if "tracking_role" not in st.session_state:
@@ -1742,26 +1745,8 @@ try:
         if mode == "3-Dimensional Transformation":
             st.subheader("📐 3D Datum Transformation")
             
-            region = saved_choice(st.selectbox, "Select Region / Zone:", ["Peninsular Malaysia", "Sabah and Sarawak"], key="trans_region")
-
-            if region == "Peninsular Malaysia":
-                modules = [
-                    "1. GDM2000 to PMSGN94", 
-                    "2. PMSGN94 to GDM2000",
-                ]
-            else:
-                modules = [
-                    "1. GDM2000 to EMSGN97", 
-                    "2. EMSGN97 to GDM2000",
-                    "3. GDM2000 to BT68 for Sabah", 
-                    "4. BT68 to GDM2000 for Sabah",
-                    "5. EMSGN97 to BT68 for Sabah", 
-                    "6. BT68 to EMSGN97 for Sabah",
-                    "7. GDM2000 to BT68 for Sarawak", 
-                    "8. BT68 to GDM2000 for Sarawak",
-                    "9. EMSGN97 to BT68 for Sarawak", 
-                    "10. BT68 to EMSGN97 for Sarawak",
-                ]
+            region = saved_choice(st.selectbox, "Select Region / Zone:", ["Peninsular Malaysia"], key="trans_region")
+            modules = ["1. GDM2000 to PMSGN94", "2. PMSGN94 to GDM2000"]
 
             selected_module = saved_choice(st.selectbox, "Transformation Module:", modules, key="trans_module_sel")
             module_key = selected_module.split(". ", 1)[1]
@@ -1795,7 +1780,7 @@ try:
                     h_in = st.number_input("Ellipsoidal Height (m)", value=10.000, format="%.3f", key="trans_h_in")
                     stn_name = st.text_input("Station Name", value="STN01", key="trans_stn_name")
 
-                if st.button("⚡ Transform Coordinates", type="primary", use_container_width=True, key="btn_transform"):
+                if st.button("⚡ Calculate & Add Result", type="primary", use_container_width=True, key="btn_transform"):
                     if coord_fmt_3d == "Deg / Min / Sec (DMS)":
                         lat_in = dt.dms_to_deg(d_lat, m_lat, s_lat)
                         lon_in = dt.dms_to_deg(d_lon, m_lon, s_lon)
@@ -1858,7 +1843,7 @@ try:
                         with c_h:
                             h_col = saved_choice(st.selectbox, "Height Column (Optional):", ["None"] + cols, index=0, key="b3d_h_col")
 
-                        if st.button("🚀 Run Transformation", type="primary", use_container_width=True, key="btn_b3d_run"):
+                        if st.button("🚀 Run & Add Batch Transformation", type="primary", use_container_width=True, key="btn_b3d_run"):
                             df_out = df_b3d.copy()
                             out_lats, out_lons, out_hs = [], [], []
 
@@ -1893,24 +1878,10 @@ try:
         # -----------------------------------------------------
         elif mode == "Map Projection":
             st.subheader("🗺️ Map Projection System")
-            proj_region = saved_choice(st.selectbox, "Select Region:", ["Peninsular Malaysia", "Sabah and Sarawak"], key="proj_region")
-
-            if proj_region == "Peninsular Malaysia":
-                proj_modules = [
-                    "1. GDM2000 to RSO Geocentric",
-                    "2. RSO Geocentric to GDM2000",
-                    "3. GDM2000 to Cassini Geocentric",
-                    "4. Cassini Geocentric to GDM2000",
-                ]
-                state_options = ["Johor", "Kedah & Perlis", "Kelantan", "N.Sembilan & Melaka", "Pahang", "Perak", "Pulau Pinang", "Selangor & Kuala Lumpur", "Terengganu"]
-            else:
-                proj_modules = [
-                    "1. GDM2000 to RSO Geocentric",
-                    "2. RSO Geocentric to GDM2000",
-                    "3. BT68 to BRSO(Old)", 
-                    "4. BRSO(Old) to BT68"
-                ]
-                state_options = ["Sabah", "Sarawak"]
+            proj_region = saved_choice(st.selectbox, "Select Region:", ["Peninsular Malaysia"], key="proj_region")
+            proj_modules = ["1. GDM2000 to RSO Geocentric", "2. RSO Geocentric to GDM2000",
+                            "3. GDM2000 to Cassini Geocentric", "4. Cassini Geocentric to GDM2000"]
+            state_options = ["Johor", "Kedah & Perlis", "Kelantan", "N.Sembilan & Melaka", "Pahang", "Perak", "Pulau Pinang", "Selangor & Kuala Lumpur", "Terengganu"]
 
             col_p1, col_p2 = st.columns(2)
             with col_p1:
@@ -1929,15 +1900,7 @@ try:
                     saved_choice(st.selectbox, "State Selection :", ["Not Applicable"], disabled=True, key="proj_state_disabled")
                     selected_state = None
 
-            if is_rso:
-                default_rso_preset = "Peninsular Malaysia Geocentric RSO" if proj_region == "Peninsular Malaysia" else "East Malaysia Geocentric RSO"
-                if "BRSO" in module_title:
-                    default_rso_preset = "BRSO Old (East Malaysia)"
-
-                rso_params_dict = dt.RSO_PARAMS[default_rso_preset]
-                selected_rso_params = None if (default_rso_preset == "Peninsular Malaysia Geocentric RSO") else rso_params_dict
-            else:
-                selected_rso_params = None
+            selected_rso_params = None  # Peninsular Malaysia geocentric RSO
 
             proc_type_proj = saved_choice(st.radio, "Processing Type:", ["Single Point", "Batch File Processing"], horizontal=True, key="proc_type_proj")
 
@@ -1975,7 +1938,7 @@ try:
                     with col_i2:
                         in_northing = st.number_input("Northing (m)", value=300000.000, format="%.3f", key="p_in_north")
 
-                if st.button("🚀 Calculate Map Projection", type="primary", use_container_width=True, key="btn_calc_proj"):
+                if st.button("🚀 Calculate & Add Projection", type="primary", use_container_width=True, key="btn_calc_proj"):
                     if is_forward:
                         lat_val = dt.dms_to_deg(p_d_lat, p_m_lat, p_s_lat) if coord_fmt_p == "DMS String" else p_dd_lat
                         lon_val = dt.dms_to_deg(p_d_lon, p_m_lon, p_s_lon) if coord_fmt_p == "DMS String" else p_dd_lon
@@ -2026,7 +1989,7 @@ try:
                         with c_c2:
                             c2_col = saved_choice(st.selectbox, "Select Coordinate 2 Column (Lon / Northing):", cols, index=min(1, len(cols) - 1), key="bproj_c2")
 
-                        if st.button("🚀 Run Batch Projection", type="primary", use_container_width=True, key="btn_bproj_run"):
+                        if st.button("🚀 Run & Add Batch Projection", type="primary", use_container_width=True, key="btn_bproj_run"):
                             df_out = df_bproj.copy()
                             res_c1, res_c2 = [], []
 
@@ -2109,7 +2072,7 @@ try:
                     with col_g3:
                         g_h = st.number_input("Ellipsoidal Height (m)", value=10.0, format="%.3f", key="g_h")
 
-                    if st.button("⚙️ Compute Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart"):
+                    if st.button("⚙️ Compute & Add Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart"):
                         lat_val = dt.dms_to_deg(g_d_lat, g_m_lat, g_s_lat) if coord_fmt_tools == "DMS String" else g_dd_lat
                         lon_val = dt.dms_to_deg(g_d_lon, g_m_lon, g_s_lon) if coord_fmt_tools == "DMS String" else g_dd_lon
                         
@@ -2137,7 +2100,7 @@ try:
                     with col_c3:
                         in_Z = st.number_input("Z (meters)", value=200173.7140, format="%.4f", key="in_z")
 
-                    if st.button("⚙️ Compute Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo"):
+                    if st.button("⚙️ Compute & Add Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo"):
                         lat_deg, lon_deg, height = dt.cartesian_to_geo(in_X, in_Y, in_Z, ellipsoid_name)
 
                         st.success("Conversion Computed Successfully!")
@@ -2225,13 +2188,27 @@ try:
                         st.error(f"Processing error: {e}")
 
 
-        # Render the saved result independently of a button click or uploader widget.
-        saved_results = st.session_state.get("gdts_results", {})
-        for slot_key, (output, filename) in saved_results.items():
-            st.markdown("---")
-            st.subheader("Saved output — " + filename.replace("_", " "))
-            st.caption("Last successful calculation from the saved inputs; recalculate after changing inputs.")
-            st.dataframe(output, use_container_width=True, hide_index=True)
-            render_single_point_downloads(output, filename_prefix=filename, key_prefix=slot_key)
+        history = datum_history(st.session_state.get("gdts_results", []))
+        if history:
+            st.subheader("Saved transformation history")
+            st.caption("Each calculation adds a new record. Earlier outputs remain until Clear output or Clear records.")
+            summary = pd.DataFrame([{"Run": i, "Operation": run["filename"].replace("_", " "),
+                                     "Recorded (MYT)": run["time"], "Points": len(run["output"])}
+                                    for i, run in enumerate(history, 1)])
+            st.dataframe(summary, hide_index=True, use_container_width=True)
+            tables = []
+            for i, run in enumerate(history, 1):
+                output = run["output"].copy()
+                output.insert(0, "GEOADJUST Run", i, allow_duplicates=True)
+                output.insert(1, "GEOADJUST Operation", run["filename"], allow_duplicates=True)
+                output.insert(2, "GEOADJUST Recorded", run["time"], allow_duplicates=True)
+                # Avoid name conflicts if an uploaded file already used these headers.
+                output.columns = [f"{col} ({j})" if col in output.columns[:j] else col for j,col in enumerate(output.columns)]
+                tables.append(output)
+                with st.expander(f"Run {i}: {run['filename'].replace('_', ' ')} ({len(run['output'])} points)"):
+                    st.dataframe(run["output"], use_container_width=True, hide_index=True)
+                    render_single_point_downloads(run["output"], filename_prefix=f"{run['filename']}_Run_{i}", key_prefix=str(i))
+            render_single_point_downloads(pd.concat(tables, ignore_index=True, sort=False),
+                                          filename_prefix="All_Transformation_Results", key_prefix="all_history")
 finally:
     checkpoint()
