@@ -139,9 +139,9 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None,
         bearings = propagate(0)
         if closing_angle is not None:
             target = first if closed else angle(final_bearing, angle_format)
-            terminal = (bearings[-1] + 180 + sign * angle(closing_angle, angle_format)) % 360
-            angular_error = (terminal - target + 180) % 360 - 180
-            angular_correction = -sign * angular_error / len(rows)
+            raw_err = ((bearings[-1] + 180 + sign * angle(closing_angle, angle_format) - target + 180) % 360) - 180
+            angular_error = sign * raw_err
+            angular_correction = -angular_error / len(rows)
             bearings = propagate(angular_correction)
 
     de = [d * math.sin(math.radians(b)) for d, b in zip(lengths, bearings)]
@@ -301,8 +301,9 @@ def solve_fieldbook(df, start, end, start_name, end_name, mode, angle_format,
                     raise ValueError("Angular closure for a link requires a terminal angle row with blank distance.")
                 closing, final = angle(terminal["Angle"], angle_format), angle(outgoing, angle_format)
                 n = len(rows) + 1
-            error = ((bearings[-1] + 180 + sign * closing - final + 180) % 360) - 180
-            correction = -sign * error / n
+            raw_err = ((bearings[-1] + 180 + sign * closing - final + 180) % 360) - 180
+            error = sign * raw_err
+            correction = -error / n
             bearings = propagate(correction)
         elif terminal is not None:
             closing = angle(terminal["Angle"], angle_format)
