@@ -8,42 +8,27 @@ def format_ddd_mmss(deg: float | None, pad_deg: bool = False) -> str:
     """Formats decimal degrees into DDD.MMSS string (e.g. 90.1530 or 090.1530)."""
     if deg is None or not math.isfinite(float(deg)):
         return "N/A"
-    deg = float(deg) % 360.0
-    total_sec = round(deg * 3600.0, 2)
-    if total_sec >= 360.0 * 3600.0:
-        total_sec = 0.0
-    d = int(total_sec // 3600)
-    rem = total_sec - d * 3600
-    m = int(rem // 60)
-    s = rem - m * 60
-    if round(s, 2) >= 60.0:
-        s = 0.0
-        m += 1
-    if m >= 60:
-        m = 0
-        d = (d + 1) % 360
-
-    sec_whole = int(round(s))
-    sec_frac = round((s - sec_whole) * 100)
-    if sec_whole >= 60:
-        sec_whole = 0
-        m += 1
-        if m >= 60:
-            m = 0
-            d = (d + 1) % 360
-
-    d_str = f"{d:03d}" if pad_deg else f"{d}"
-    if abs(s - sec_whole) > 1e-4 and sec_frac > 0:
-        return f"{d_str}.{m:02d}{sec_whole:02d}{sec_frac:02d}".rstrip("0")
-    return f"{d_str}.{m:02d}{sec_whole:02d}"
+    ticks = round((float(deg) % 360.0) * 360000) % (360 * 360000)
+    d, rem = divmod(ticks, 360000)
+    m, rem = divmod(rem, 6000)
+    sec, hundredths = divmod(rem, 100)
+    d_str = f"{d:03d}" if pad_deg else str(d)
+    extra = f"{hundredths:02d}".rstrip("0") if hundredths else ""
+    return f"{d_str}.{m:02d}{sec:02d}{extra}"
 
 
-def angle(value) -> float:
+def angle(value, angle_format="DDD.MMSS") -> float:
     """
     Parses an angle or bearing into Decimal Degrees.
     Primary format: DDD.MMSS (e.g., 90.1530 = 90° 15' 30", 125.45125 = 125° 45' 12.5").
     Also accepts legacy D:M:S / D°M'S" strings.
     """
+    if angle_format == "Decimal degrees":
+        try: result = float(value)
+        except (ValueError, TypeError): raise ValueError(f"Invalid decimal degree angle: {value}") from None
+        if not math.isfinite(result) or not 0 <= result < 360:
+            raise ValueError("Decimal degree angles must be in [0, 360).")
+        return result
     s = str(value).strip()
     if not s:
         raise ValueError("Empty angle/bearing value.")
@@ -80,7 +65,7 @@ def angle(value) -> float:
     return a
 
 
-def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, closing_angle=None, final_bearing=None):
+def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, closing_angle=None, final_bearing=None, angle_format='DDD.MMSS'):
     """
     start/end are (E, N). In angle mode first row angle is blank; subsequent
     rows contain clockwise angles (DDD.MMSS) from backsight to foresight.
@@ -124,7 +109,7 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, c
             values.append(None)
             obs_strs.append("")
         else:
-            deg_val = angle(r[field])
+            deg_val = angle(r[field], angle_format)
             values.append(deg_val)
             obs_strs.append(format_ddd_mmss(deg_val))
 
@@ -136,7 +121,7 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, c
     if mode == 'bearing':
         bearings = values[:]
     else:
-        first = angle(initial_bearing)
+        first = angle(initial_bearing, angle_format)
 
         def propagate(c):
             bs = [first]
@@ -146,8 +131,8 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, c
 
         bearings = propagate(0)
         if closing_angle is not None:
-            target = first if closed else angle(final_bearing)
-            terminal = (bearings[-1] + 180 + angle(closing_angle)) % 360
+            target = first if closed else angle(final_bearing, angle_format)
+            terminal = (bearings[-1] + 180 + angle(closing_angle, angle_format)) % 360
             angular_error = (terminal - target + 180) % 360 - 180
             angular_correction = -angular_error / len(rows)
             bearings = propagate(angular_correction)
@@ -207,12 +192,115 @@ def adjust_traverse(df, start, end=None, mode='bearing', initial_bearing=None, c
         precision=total / f if f > 1e-10 else math.inf,
         angular_error=angular_error,
         angular_correction=angular_correction,
-        closing_angle=format_ddd_mmss(angle(closing_angle)) if closing_angle is not None else None,
-        final_bearing=format_ddd_mmss(angle(final_bearing)) if final_bearing is not None else None,
-        initial_bearing=format_ddd_mmss(angle(initial_bearing)) if initial_bearing is not None else None,
+        closing_angle=format_ddd_mmss(angle(closing_angle, angle_format)) if closing_angle is not None else None,
+        final_bearing=format_ddd_mmss(angle(final_bearing, angle_format)) if final_bearing is not None else None,
+        initial_bearing=format_ddd_mmss(angle(initial_bearing, angle_format)) if initial_bearing is not None else None,
         remaining=math.hypot(e - end[0], n - end[1]),
         closed=closed,
         mode=mode,
         num_stations=len(set(names)),
         num_legs=len(lengths),
     )
+
+def fieldbook_columns(mode):
+    return ["AT", "FROM", "TO", "Angle", "Distance"] if mode == "angle" else ["FROM", "TO", "Bearing", "Distance"]
+
+def normalize_fieldbook(df, mode):
+    """Case-insensitive headers; retain station names as text, never infer missing angles."""
+    df = df.copy().replace(r"^\s*$", None, regex=True).dropna(how="all")
+    aliases = {"at":"AT","from":"FROM","to":"TO","angle":"Angle","bearing":"Bearing","distance":"Distance",
+               "distancem":"Distance","dist":"Distance"}
+    keys = [aliases.get(re.sub(r"[^a-z0-9]", "", str(c).lower()), str(c)) for c in df.columns]
+    df.columns = keys
+    required = fieldbook_columns(mode)
+    if any(list(df.columns).count(c) != 1 for c in required):
+        raise ValueError("Required unique columns: " + ", ".join(required))
+    result = df[required].reset_index(drop=True)
+    for c in ["AT","FROM","TO"]:
+        if c in result:
+            result[c] = result[c].map(lambda x: "" if pd.isna(x) else str(x).strip())
+    return result
+
+def solve_fieldbook(df, start, end, start_name, end_name, mode, angle_format,
+                    orientation=None, apply_angular=False, outgoing=None):
+    """Field-book angles: AT occupied, FROM backsight, TO foresight.
+    Closed: orientation is independently known first-leg bearing. Angle at
+    start closes the loop. Link: orientation is start-to-backsight bearing;
+    a distance-blank final row records the terminal angle to known foresight.
+    """
+    raw = normalize_fieldbook(df, mode)
+    closed = end is None
+    if not start_name.strip() or (not closed and (not end_name.strip() or start_name == end_name)):
+        raise ValueError("Provide distinct known start and end station names for a link.")
+    target = start_name if closed else end_name
+    def check_end(legs):
+        if not len(legs) or legs.iloc[0]["From"] != start_name or legs.iloc[-1]["To"] != target:
+            raise ValueError(f"Traverse must start at {start_name} and end at {target}.")
+    if mode == "bearing":
+        legs = raw.rename(columns={"FROM":"From","TO":"To"})
+        check_end(legs)
+        r = adjust_traverse(legs, start, end, "bearing", angle_format=angle_format)
+    else:
+        terminal = None
+        rows = raw.copy()
+        if not closed and len(rows) and pd.isna(rows.iloc[-1]["Distance"]):
+            terminal = rows.iloc[-1]
+            rows = rows.iloc[:-1].reset_index(drop=True)
+        if len(rows) < (3 if closed else 2):
+            raise ValueError("Insufficient traverse legs.")
+        for i, row in rows.iterrows():
+            a,b,c = row["AT"],row["FROM"],row["TO"]
+            if not all((a,b,c)) or len({a,b,c}) != 3:
+                raise ValueError(f"Row {i+1}: AT, FROM and TO must be three distinct station names.")
+            if i and (a != rows.iloc[i-1]["TO"] or b != rows.iloc[i-1]["AT"]):
+                raise ValueError(f"Row {i+1}: AT must equal previous TO, FROM must equal previous AT.")
+        if closed and rows.iloc[0]["FROM"] != rows.iloc[-1]["AT"]:
+            raise ValueError("First FROM must be the final occupied station for a closed loop.")
+        if terminal is not None:
+            if terminal["AT"] != rows.iloc[-1]["TO"] or terminal["FROM"] != rows.iloc[-1]["AT"] or not terminal["TO"] or len({terminal["AT"],terminal["FROM"],terminal["TO"]}) != 3:
+                raise ValueError("Terminal angle must use end station AT, previous AT as FROM and known foresight TO.")
+        values = [angle(v, angle_format) for v in rows["Angle"]]
+        ori = angle(orientation, angle_format)
+        initial = ori if closed else (ori+values[0])%360
+        def propagate(correction):
+            current = ori if closed else (ori + values[0] + correction)%360
+            bearings = [current]
+            for v in values[1:]:
+                current = (current + 180 + v + correction)%360
+                bearings.append(current)
+            return bearings
+        bearings = propagate(0)
+        error, correction, closing, final = None, 0., None, None
+        if apply_angular:
+            if closed:
+                closing, final = values[0], ori
+                n = len(rows)
+            else:
+                if terminal is None:
+                    raise ValueError("Angular closure for a link requires a terminal angle row with blank distance.")
+                closing, final = angle(terminal["Angle"],angle_format), angle(outgoing,angle_format)
+                n = len(rows)+1
+            error = ((bearings[-1]+180+closing-final+180)%360)-180
+            correction = -error/n
+            bearings = propagate(correction)
+        elif terminal is not None:
+            closing = angle(terminal["Angle"],angle_format)
+        legs = pd.DataFrame({"From":rows["AT"],"To":rows["TO"],"Bearing":bearings,"Distance":rows["Distance"]})
+        check_end(legs)
+        r = adjust_traverse(legs, start, end, "bearing", angle_format="Decimal degrees")
+        r["mode"]="angle"
+        r["legs"].rename(columns={"Bearing Obs (DDD.MMSS)":"Angle Obs (DDD.MMSS)"},inplace=True)
+        r["legs"]["Angle Obs (DDD.MMSS)"]=[format_ddd_mmss(v) for v in values]
+        r.update(angular_error=error, angular_correction=correction,
+                 initial_bearing=format_ddd_mmss(initial),
+                 closing_angle=format_ddd_mmss(closing) if closing is not None else None,
+                 final_bearing=format_ddd_mmss(final) if final is not None and not closed else None)
+    if angle_format == "Decimal degrees":
+        # Preserve the input notation and expose adjusted decimal bearings from
+        # full-precision coordinate increments rather than rounded DMS strings.
+        r["legs"]["Adj Bearing (decimal degrees)"] = [
+            math.degrees(math.atan2(e,n))%360 if math.hypot(e,n)>1e-12 else math.nan
+            for e,n in zip(r["legs"]["Adj Depart (m)"],r["legs"]["Adj Latitude (m)"])]
+    r.update(input_fieldbook=raw, input_angle_format=angle_format,
+             known_start=start_name, known_end=target, orientation_input=orientation)
+    return r
