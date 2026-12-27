@@ -79,7 +79,7 @@ def loop_closures(df):
                          "Chi-square (independent)":float(delta@np.linalg.solve(S+C,delta))})
     return pd.DataFrame(rows)
 
-def adjust_3d_network(df_input, fixed_stations, conf_level=.95):
+def adjust_3d_network(df_input, fixed_stations, conf_level=.95, include_loops=True):
     """Whitened weighted LS; all controls hard-fixed; independent baseline blocks."""
     df=normalize_baselines(df_input)
     names=station_names(df)
@@ -150,7 +150,7 @@ def adjust_3d_network(df_input, fixed_stations, conf_level=.95):
                           **{f"Standardized v{k}":z[j] for j,k in enumerate("XYZ")}})
     qlabels=[f"{n}_{axis}" for n in unknown for axis in "XYZ"]
     return {"stations":pd.DataFrame(coords),"residuals":pd.DataFrame(residuals),
-            "stats":stats,"loops":loop_closures(df),"coordinate_covariance":pd.DataFrame(Q,index=qlabels,columns=qlabels)}
+            "stats":stats,"loops":loop_closures(df) if include_loops else pd.DataFrame(),"coordinate_covariance":pd.DataFrame(Q,index=qlabels,columns=qlabels)}
 
 
 def relative_precision(result,df,conf=.95):
