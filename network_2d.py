@@ -4,10 +4,18 @@ import re
 import pandas as pd
 
 
-def format_ddd_mmss(deg: float | None, pad_deg: bool = False) -> str:
-    """Formats decimal degrees into DDD.MMSS string (e.g. 90.1530 or 090.1530)."""
+def format_ddd_mmss(deg: float | None, pad_deg: bool = False, decimals: int = 4) -> str:
+    """Formats decimal degrees into DDD.MMSS string.
+    When decimals=4, rounds to nearest whole second (e.g. 248.5020).
+    """
     if deg is None or not math.isfinite(float(deg)):
         return "N/A"
+    if decimals == 4:
+        total_sec = round((float(deg) % 360.0) * 3600) % (360 * 3600)
+        d, rem = divmod(total_sec, 3600)
+        m, sec = divmod(rem, 60)
+        d_str = f"{d:03d}" if pad_deg else str(d)
+        return f"{d_str}.{m:02d}{sec:02d}"
     ticks = round((float(deg) % 360.0) * 360000) % (360 * 360000)
     d, rem = divmod(ticks, 360000)
     m, rem = divmod(rem, 6000)
@@ -15,7 +23,6 @@ def format_ddd_mmss(deg: float | None, pad_deg: bool = False) -> str:
     d_str = f"{d:03d}" if pad_deg else str(d)
     extra = f"{hundredths:02d}".rstrip("0") if hundredths else ""
     return f"{d_str}.{m:02d}{sec:02d}{extra}"
-
 
 def angle(value, angle_format="DDD.MMSS") -> float:
     """
