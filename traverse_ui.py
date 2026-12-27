@@ -10,12 +10,13 @@ def clean_rows(df):
     return df.replace(r'^\s*$', None, regex=True).dropna(how='all').reset_index(drop=True)
 
 
-def preview_rows(df, start, mode, initial, angle_format="DDD.MMSS"):
+def preview_rows(df, start, mode, initial, angle_format="DDD.MMSS", angle_direction="clockwise"):
     """Plot complete, connected legs up to the first unfinished/invalid row."""
     points = []
     issue = None
     bearing = None
     e, n = start
+    sign = 1.0 if angle_direction == "clockwise" else -1.0
     for i, row in clean_rows(df).iterrows():
         try:
             a, b = [str(row[k]).strip() if pd.notna(row[k]) else '' for k in ('From', 'To')]
@@ -31,7 +32,7 @@ def preview_rows(df, start, mode, initial, angle_format="DDD.MMSS"):
             elif i == 0:
                 bearing = angle(initial, angle_format)
             else:
-                bearing = (bearing + 180 + angle(row['Angle'], angle_format)) % 360
+                bearing = (bearing + 180 + sign * angle(row['Angle'], angle_format)) % 360
             if not points:
                 points.append((a, e, n))
             e += d * math.sin(math.radians(bearing))
@@ -94,7 +95,6 @@ def diagram(series, control=None, width=540, height=280):
         d.add(String(x + 7, y - 12, 'Known end', fontSize=8))
 
     # --- Segmented Alternating Black/White Graphic Scale Bar ---
-    # Choose a clean round ground distance for the scale bar
     raw_bar_dist = span / 4.0
     mag = 10 ** math.floor(math.log10(max(raw_bar_dist, 1e-6)))
     norm = raw_bar_dist / mag
@@ -117,7 +117,6 @@ def diagram(series, control=None, width=540, height=280):
             strokeColor=colors.HexColor('#222222'), strokeWidth=0.8, fillColor=fill_c
         ))
 
-    # Scale bar tick labels (0, mid, full)
     d.add(String(sb_x0 - 2, sb_y0 + sb_h + 4, "0", fontSize=7.5, fillColor=colors.HexColor('#333333')))
     d.add(String(sb_x0 + bar_px / 2 - 8, sb_y0 + sb_h + 4, f"{bar_dist / 2:.3g}", fontSize=7.5, fillColor=colors.HexColor('#333333')))
     d.add(String(sb_x0 + bar_px - 14, sb_y0 + sb_h + 4, f"{bar_dist:.3g} m", fontSize=7.5, fillColor=colors.HexColor('#333333')))
@@ -137,9 +136,12 @@ def show_diagram(st, series, control=None):
 
 
 def summary(r):
+    direction = r.get('angle_direction', 'clockwise')
+    dir_label = 'Clockwise (Right)' if direction == 'clockwise' else 'Counter-Clockwise (Left)'
     return [
         ('Traverse Type', 'Closed Loop' if r['closed'] else 'Link (Known Start & End)'),
         ('Observation Mode', f"{r['mode'].title()} (DDD.MMSS)"),
+        ('Angle Direction', dir_label if r['mode'] == 'angle' else 'Not applicable'),
         ('Number of Stations', str(r['num_stations'])),
         ('Number of Traverse Legs', str(r['num_legs'])),
         ('Total Observed Distance (m)', f"{r['total']:.3f}"),
@@ -195,12 +197,12 @@ def make_pdf(r, project_meta):
         alignment=1
     )
 
-    # --- Header Banner (Matches 1D Report) ---
+    # --- Header Banner ---
     story.append(Paragraph("GEOADJUST — 2D Traverse Adjustment Report", title_style))
     story.append(Paragraph("Planar Geodetic Bowditch (Compass Rule) Adjustment System (Angles in DDD.MMSS)", subtitle_style))
     story.append(Spacer(1, 6))
 
-    # --- Project Metadata Box (Matches 1D Report) ---
+    # --- Project Metadata Box ---
     meta_data = [
         [Paragraph("<b>Project Name:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('name', '-'))), stat_label_style),
          Paragraph("<b>Date:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('date', '-'))), stat_label_style)],
@@ -218,18 +220,24 @@ def make_pdf(r, project_meta):
     story.append(Spacer(1, 10))
     if "input_fieldbook" in r:
         raw = r["input_fieldbook"]
-        story.append(Paragraph("Input notation: "+html_escape(r["input_angle_format"]) +
-                               " | Known start: "+html_escape(r["known_start"]) +
-                               " | Known end: "+html_escape(r["known_end"]), note_style))
-        if r["mode"]=="angle":
-            story.append(Paragraph("AT = occupied; FROM = backsight; TO = foresight. Orientation input: "+html_escape(str(r["orientation_input"])),note_style))
-        story.append(Paragraph("Original Field Observations",styles["Heading2"]))
-        rows = [[Paragraph(html_escape(str(c)),tbl_header_style) for c in raw.columns]]
-        rows += [[Paragraph(html_escape("" if pd.isna(v) else str(v)),tbl_cell_style) for v in row]
-                 for row in raw.itertuples(index=False,name=None)]
-        t_raw=Table(rows,colWidths=[540/len(raw.columns)]*len(raw.columns),repeatRows=1)
-        t_raw.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1E88E5")),
-                                    ("GRID",(0,0),(-1,-1),.4,colors.HexColor("#CCCCCC"))]))
+        direction = r.get("angle_direction", "clockwise")
+        dir_text = "Clockwise (Right)" if direction == "clockwise" else "Counter-Clockwise (Left)"
+        story.append(Paragraph(
+            "Input notation: " + html_escape(r["input_angle_format"]) +
+            " | Known start: " + html_escape(r["known_start"]) +
+            " | Known end: " + html_escape(r["known_end"]) +
+            (f" | Angle direction: {dir_text}" if r["mode"] == "angle" else ""),
+            note_style
+        ))
+        if r["mode"] == "angle":
+            story.append(Paragraph("AT = occupied; FROM = backsight; TO = foresight. Orientation input: " + html_escape(str(r["orientation_input"])), note_style))
+        story.append(Paragraph("Original Field Observations", styles["Heading2"]))
+        rows = [[Paragraph(html_escape(str(c)), tbl_header_style) for c in raw.columns]]
+        rows += [[Paragraph(html_escape("" if pd.isna(v) else str(v)), tbl_cell_style) for v in row]
+                 for row in raw.itertuples(index=False, name=None)]
+        t_raw = Table(rows, colWidths=[540 / len(raw.columns)] * len(raw.columns), repeatRows=1)
+        t_raw.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
+                                   ("GRID", (0, 0), (-1, -1), .4, colors.HexColor("#CCCCCC"))]))
         story.append(t_raw)
 
     # --- Section 1: Adjustment Statistical & Closure Summary ---
@@ -359,15 +367,14 @@ def make_pdf(r, project_meta):
     story.append(Spacer(1, 10))
     if "Adj Bearing (decimal degrees)" in legs:
         story.append(Paragraph("Adjusted Bearings — Decimal Degrees", styles["Heading2"]))
-        rows=[[Paragraph(c,tbl_header_style) for c in ["From","To","Adjusted Bearing (decimal degrees)"]]]
-        rows += [[Paragraph(html_escape(str(a)),tbl_cell_style),Paragraph(html_escape(str(b)),tbl_cell_style),
-                  Paragraph(f"{v:.8f}" if pd.notna(v) else "N/A",tbl_cell_style)]
-                 for a,b,v in legs[["From","To","Adj Bearing (decimal degrees)"]].itertuples(index=False,name=None)]
-        t_dd=Table(rows,colWidths=[120,120,300],repeatRows=1)
-        t_dd.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1E88E5")),
-                                  ("GRID",(0,0),(-1,-1),.4,colors.HexColor("#CCCCCC"))]))
+        rows = [[Paragraph(c, tbl_header_style) for c in ["From", "To", "Adjusted Bearing (decimal degrees)"]]]
+        rows += [[Paragraph(html_escape(str(a)), tbl_cell_style), Paragraph(html_escape(str(b)), tbl_cell_style),
+                  Paragraph(f"{v:.8f}" if pd.notna(v) else "N/A", tbl_cell_style)]
+                 for a, b, v in legs[["From", "To", "Adj Bearing (decimal degrees)"]].itertuples(index=False, name=None)]
+        t_dd = Table(rows, colWidths=[120, 120, 300], repeatRows=1)
+        t_dd.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
+                                  ("GRID", (0, 0), (-1, -1), .4, colors.HexColor("#CCCCCC"))]))
         story.append(t_dd)
-
 
     # --- Section 5: Network Plot ---
     story.append(Paragraph("<b>Traverse Network Diagram</b>", styles['Heading2']))
@@ -408,7 +415,7 @@ def _render_traverse():
             "observer": default_observer,
         }
 
-    # --- Project Settings (Matches 1D Tab) ---
+    # --- Project Settings ---
     st.subheader("📝 Project & Control Settings")
     meta = st.session_state["tr2_proj_meta"]
     col_m1, col_m2, col_m3, col_m4 = st.columns(4)
@@ -444,141 +451,152 @@ def _render_traverse():
     st.caption("Grid bearings clockwise from north; horizontal distances in metres. DDD.MMSS: 90.1530 = 90°15′30″. Decimal degrees: 90.25833333.")
     closed = kind.startswith("Closed")
     st.subheader("Known station coordinates")
-    c1,c2,c3 = st.columns(3)
-    start_name=c1.text_input("Known start station", "A", key="tr2_known_start").strip()
-    start=(c2.number_input("Start Easting (m)",value=1000.,format="%.3f",key="tr2_e"),
-           c3.number_input("Start Northing (m)",value=1000.,format="%.3f",key="tr2_n"))
+    c1, c2, c3 = st.columns(3)
+    start_name = c1.text_input("Known start station", "A", key="tr2_known_start").strip()
+    start = (c2.number_input("Start Easting (m)", value=1000., format="%.3f", key="tr2_e"),
+             c3.number_input("Start Northing (m)", value=1000., format="%.3f", key="tr2_n"))
     end = None
-    end_name=start_name
+    end_name = start_name
     if not closed:
-        c1,c2,c3=st.columns(3)
-        end_name=c1.text_input("Known end station","E",key="tr2_known_end").strip()
-        end=(c2.number_input("End Easting (m)",value=1100.,format="%.3f",key="tr2_ee"),
-             c3.number_input("End Northing (m)",value=1100.,format="%.3f",key="tr2_nn"))
+        c1, c2, c3 = st.columns(3)
+        end_name = c1.text_input("Known end station", "E", key="tr2_known_end").strip()
+        end = (c2.number_input("End Easting (m)", value=1100., format="%.3f", key="tr2_ee"),
+               c3.number_input("End Northing (m)", value=1100., format="%.3f", key="tr2_nn"))
 
-    orientation=outgoing=None
-    apply_ang=False
-    if mode=="angle":
-        st.info("AT = occupied station; FROM = backsight; TO = foresight. Angle is clockwise FROM → TO at AT. Distance is AT → TO.")
+    angle_direction = "clockwise"
+    orientation = outgoing = None
+    apply_ang = False
+    if mode == "angle":
+        angle_direction = saved_choice(
+            st.radio,
+            "Angle Direction (FROM → TO at AT)",
+            ["clockwise", "counter-clockwise"],
+            format_func=lambda x: "Clockwise (Angle to the Right)" if x == "clockwise" else "Counter-Clockwise (Angle to the Left)",
+            horizontal=True,
+            key="tr2_angle_dir",
+        )
+        dir_word = "clockwise" if angle_direction == "clockwise" else "counter-clockwise"
+        st.info(f"AT = occupied station; FROM = backsight; TO = foresight. Angle is {dir_word} FROM → TO at AT. Distance is AT → TO.")
         if closed:
             st.caption("First FROM must be the last occupied station. The first angle closes the loop; enter the independently known first-leg bearing.")
         else:
             st.caption("Enter the known bearing from the start AT to its backsight FROM. For angular closure add a final AT=end, FROM=previous station, TO=known foresight row with blank distance.")
-        orientation=st.text_input("Known first-leg bearing (AT → TO)" if closed else "Known start backsight bearing (AT → FROM)",
-                                  "90.0000" if closed else "0.0000",key="tr2_orientation_"+("closed" if closed else "link"))
-        apply_ang=st.checkbox("Apply angular closure adjustment",True,key="tr2_angular")
+        orientation = st.text_input("Known first-leg bearing (AT → TO)" if closed else "Known start backsight bearing (AT → FROM)",
+                                    "90.0000" if closed else "0.0000", key="tr2_orientation_" + ("closed" if closed else "link"))
+        apply_ang = st.checkbox("Apply angular closure adjustment", True, key="tr2_angular")
         if not closed and apply_ang:
-            outgoing=st.text_input("Known end outgoing bearing (AT → TO)", "0.0000",key="tr2_final")
+            outgoing = st.text_input("Known end outgoing bearing (AT → TO)", "0.0000", key="tr2_final")
 
     # Separate manual records by observation type, traverse type and input notation.
-    tag=mode+"_"+("closed" if closed else "link")+"_"+("dd" if angle_format=="Decimal degrees" else "dms")
-    columns=fieldbook_columns(mode)
-    if mode=="bearing":
-        sample=pd.DataFrame([["A","B","90.0000",100],["B","C","0.0000",100],
-                             ["C","D","270.0000",100],["D","A" if closed else "E","180.0000" if closed else "90.0000",100]],columns=columns)
+    tag = mode + "_" + ("closed" if closed else "link") + "_" + ("dd" if angle_format == "Decimal degrees" else "dms")
+    columns = fieldbook_columns(mode)
+    if mode == "bearing":
+        sample = pd.DataFrame([["A", "B", "90.0000", 100], ["B", "C", "0.0000", 100],
+                               ["C", "D", "270.0000", 100], ["D", "A" if closed else "E", "180.0000" if closed else "90.0000", 100]], columns=columns)
     elif closed:
-        sample=pd.DataFrame([["A","D","B","90.0000",100],["B","A","C","90.0000",100],
-                             ["C","B","D","90.0000",100],["D","C","A","90.0000",100]],columns=columns)
+        sample = pd.DataFrame([["A", "D", "B", "90.0000", 100], ["B", "A", "C", "90.0000", 100],
+                               ["C", "B", "D", "90.0000", 100], ["D", "C", "A", "90.0000", 100]], columns=columns)
     else:
-        sample=pd.DataFrame([["A","BS","B","90.0000",100],["B","A","E","90.0000",100],
-                             ["E","B","FS","180.0000",""]],columns=columns)
+        sample = pd.DataFrame([["A", "BS", "B", "90.0000", 100], ["B", "A", "E", "90.0000", 100],
+                               ["E", "B", "FS", "180.0000", ""]], columns=columns)
     with st.expander("Input format & sample CSV"):
-        st.dataframe(sample,hide_index=True,use_container_width=True)
-        st.download_button("Download sample CSV",sample.to_csv(index=False),"Sample_2D_"+tag+".csv","text/csv",key="tr2_template")
-    method=saved_choice(st.radio,"Select Data Input Method:",["✍️ Manual Key-in","📁 Upload CSV / Excel File"],horizontal=True,key="tr2_input")
+        st.dataframe(sample, hide_index=True, use_container_width=True)
+        st.download_button("Download sample CSV", sample.to_csv(index=False), "Sample_2D_" + tag + ".csv", "text/csv", key="tr2_template")
+    method = saved_choice(st.radio, "Select Data Input Method:", ["✍️ Manual Key-in", "📁 Upload CSV / Excel File"], horizontal=True, key="tr2_input")
     if method.startswith("✍️"):
-        record_key="tr2_records_"+tag
-        editor_key="tr2_records_editor_"+tag
-        draft="tr2_draft_"+tag+"_"
-        pending=st.session_state.get(draft+"pending")
+        record_key = "tr2_records_" + tag
+        editor_key = "tr2_records_editor_" + tag
+        draft = "tr2_draft_" + tag + "_"
+        pending = st.session_state.get(draft + "pending")
         if pending is not None:
-            forget(draft+"pending")
+            forget(draft + "pending")
             for col in columns:
-                st.session_state[draft+col]=pending.get(col,"")
-        records=st.session_state.setdefault(record_key,[])
+                st.session_state[draft + col] = pending.get(col, "")
+        records = st.session_state.setdefault(record_key, [])
         st.subheader("Enter observation")
         st.caption("Add one field observation at a time. The next station is suggested automatically; review it before submitting.")
-        with st.form("traverse_fieldbook_"+tag):
-            fields=st.columns(len(columns))
-            values={}
-            for col,container in zip(columns,fields):
-                default=start_name if not records and col==("AT" if mode=="angle" else "FROM") else ""
-                label=col if col not in ("Angle","Bearing","Distance") else (col+" ("+angle_format+")" if col!="Distance" else "Distance (m)")
-                values[col]=container.text_input(label,value=default,key=draft+col)
-            add=st.form_submit_button("➕ Add Observation Record",use_container_width=True)
+        with st.form("traverse_fieldbook_" + tag):
+            fields = st.columns(len(columns))
+            values = {}
+            for col, container in zip(columns, fields):
+                default = start_name if not records and col == ("AT" if mode == "angle" else "FROM") else ""
+                label = col if col not in ("Angle", "Bearing", "Distance") else (col + " (" + angle_format + ")" if col != "Distance" else "Distance (m)")
+                values[col] = container.text_input(label, value=default, key=draft + col)
+            add = st.form_submit_button("➕ Add Observation Record", use_container_width=True)
         if add:
             try:
-                row={col:str(val).strip() for col,val in values.items()}
-                names=[row[col] for col in columns if col in ("AT","FROM","TO")]
-                if not all(names) or len(set(names))!=len(names):
+                row = {col: str(val).strip() for col, val in values.items()}
+                names = [row[col] for col in columns if col in ("AT", "FROM", "TO")]
+                if not all(names) or len(set(names)) != len(names):
                     raise ValueError("Complete distinct station names.")
-                field="Angle" if mode=="angle" else "Bearing"
-                angle(row[field],angle_format)
+                field = "Angle" if mode == "angle" else "Bearing"
+                angle(row[field], angle_format)
                 if row["Distance"]:
-                    distance=float(row["Distance"])
-                    if not math.isfinite(distance) or distance<=0: raise ValueError("Distance must be positive.")
-                    row["Distance"]=distance
-                elif mode!="angle" or closed or row["AT"]!=end_name:
+                    distance = float(row["Distance"])
+                    if not math.isfinite(distance) or distance <= 0: raise ValueError("Distance must be positive.")
+                    row["Distance"] = distance
+                elif mode != "angle" or closed or row["AT"] != end_name:
                     raise ValueError("Distance is required except for the terminal link angle.")
-                else: row["Distance"]=None
+                else: row["Distance"] = None
                 records.append(row)
-                nxt={"FROM":row["AT"],"AT":row["TO"]} if mode=="angle" else {"FROM":row["TO"]}
-                st.session_state[draft+"pending"]=nxt
+                nxt = {"FROM": row["AT"], "AT": row["TO"]} if mode == "angle" else {"FROM": row["TO"]}
+                st.session_state[draft + "pending"] = nxt
                 forget(editor_key)
                 st.rerun()
-            except (ValueError,TypeError) as exc:
+            except (ValueError, TypeError) as exc:
                 st.error(str(exc))
-        df=pd.DataFrame(records,columns=columns)
+        df = pd.DataFrame(records, columns=columns)
         if len(df):
             st.subheader(f"Collected observations ({len(df)})")
-            display=df.copy()
-            display["Delete"]=False
-            edited=saved_editor(st.data_editor,display,key=editor_key,hide_index=True,use_container_width=True,
-                                column_config={"Delete":st.column_config.CheckboxColumn("Delete")})
-            if st.button("Save changes / delete selected",key="_tr2_save_"+tag):
-                st.session_state[record_key]=edited.loc[~edited["Delete"].astype(bool),columns].to_dict("records")
+            display = df.copy()
+            display["Delete"] = False
+            edited = saved_editor(st.data_editor, display, key=editor_key, hide_index=True, use_container_width=True,
+                                  column_config={"Delete": st.column_config.CheckboxColumn("Delete")})
+            if st.button("Save changes / delete selected", key="_tr2_save_" + tag):
+                st.session_state[record_key] = edited.loc[~edited["Delete"].astype(bool), columns].to_dict("records")
                 forget(editor_key)
                 st.rerun()
     else:
-        f=saved_uploader(st.file_uploader,"Upload Traverse File (.csv or .xlsx)",type=["csv","xlsx"],key="tr2_upload_"+tag)
+        f = saved_uploader(st.file_uploader, "Upload Traverse File (.csv or .xlsx)", type=["csv", "xlsx"], key="tr2_upload_" + tag)
         if f is None: return
         try:
-            raw=pd.read_csv(f,dtype=str) if f.name.lower().endswith(".csv") else pd.read_excel(f,dtype=str)
-            df=normalize_fieldbook(raw,mode)
-            st.dataframe(df,hide_index=True,use_container_width=True)
+            raw = pd.read_csv(f, dtype=str) if f.name.lower().endswith(".csv") else pd.read_excel(f, dtype=str)
+            df = normalize_fieldbook(raw, mode)
+            st.dataframe(df, hide_index=True, use_container_width=True)
         except Exception as exc:
-            st.error(str(exc));return
+            st.error(str(exc)); return
     try:
-        df=normalize_fieldbook(df,mode)
+        df = normalize_fieldbook(df, mode)
     except ValueError as exc:
-        st.error(str(exc));return
+        st.error(str(exc)); return
     st.subheader("Live traverse preview")
     try:
-        if mode=="bearing":
-            preview=df.rename(columns={"FROM":"From","TO":"To"})
-            points,issue=preview_rows(preview,start,mode,None,angle_format)
+        if mode == "bearing":
+            preview = df.rename(columns={"FROM": "From", "TO": "To"})
+            points, issue = preview_rows(preview, start, mode, None, angle_format, angle_direction)
         else:
-            preview=df[df["Distance"].notna()].rename(columns={"AT":"From","TO":"To"})
-            initial=angle(orientation,angle_format)
+            preview = df[df["Distance"].notna()].rename(columns={"AT": "From", "TO": "To"})
+            initial = angle(orientation, angle_format)
+            sign = 1.0 if angle_direction == "clockwise" else -1.0
             if not closed and len(preview):
-                initial=(initial+angle(preview.iloc[0]["Angle"],angle_format))%360
-            preview=preview.copy()
-            preview["Angle"]=[angle(v,angle_format) for v in preview["Angle"]]
-            points,issue=preview_rows(preview,start,mode,initial,"Decimal degrees")
+                initial = (initial + sign * angle(preview.iloc[0]["Angle"], angle_format)) % 360
+            preview = preview.copy()
+            preview["Angle"] = [angle(v, angle_format) for v in preview["Angle"]]
+            points, issue = preview_rows(preview, start, mode, initial, "Decimal degrees", angle_direction)
         if points:
-            show_diagram(st,[("Traverse line",points,"#1E88E5")],(end_name,*(end or start)))
+            show_diagram(st, [("Traverse line", points, "#1E88E5")], (end_name, *(end or start)))
         if issue: st.warning(issue)
-    except (ValueError,TypeError,KeyError) as exc:
-        st.caption("Preview: "+str(exc))
-    signature=repr((proj_name,proj_date,proj_inst,proj_obs,kind,mode,angle_format,start,end,start_name,end_name,orientation,apply_ang,outgoing,df.to_json(orient="split")))
-    if st.button("🚀 Run 2D Bowditch Adjustment",type="primary",use_container_width=True,key="tr2_run",disabled=df.empty):
+    except (ValueError, TypeError, KeyError) as exc:
+        st.caption("Preview: " + str(exc))
+    signature = repr((proj_name, proj_date, proj_inst, proj_obs, kind, mode, angle_format, angle_direction, start, end, start_name, end_name, orientation, apply_ang, outgoing, df.to_json(orient="split")))
+    if st.button("🚀 Run 2D Bowditch Adjustment", type="primary", use_container_width=True, key="tr2_run", disabled=df.empty):
         try:
-            r=solve_fieldbook(df,start,end,start_name,end_name,mode,angle_format,orientation,apply_ang,outgoing)
-            pdf=make_pdf(r,st.session_state["tr2_proj_meta"])
-            st.session_state["tr2_result"]=(signature,r)
-            st.session_state["tr2_result_report"]=(pdf,custom_filename_2d)
+            r = solve_fieldbook(df, start, end, start_name, end_name, mode, angle_format, orientation, apply_ang, outgoing, angle_direction=angle_direction)
+            pdf = make_pdf(r, st.session_state["tr2_proj_meta"])
+            st.session_state["tr2_result"] = (signature, r)
+            st.session_state["tr2_result_report"] = (pdf, custom_filename_2d)
             st.success("2D Bowditch Adjustment Complete!")
-        except (ValueError,TypeError,OverflowError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             st.error(str(exc))
 
     saved = st.session_state.get('tr2_result')
@@ -589,12 +607,14 @@ def _render_traverse():
 
     r = saved[1]
 
-    # --- 1D-Styled Adjustment Statistical Summary ---
+    # --- Adjustment Statistical Summary ---
     st.markdown("---")
     st.subheader("📊 Adjustment Closure & Statistical Summary")
+    dir_label = "Clockwise" if r.get("angle_direction", "clockwise") == "clockwise" else "Counter-Clockwise"
     st.caption(
         f"Method: Bowditch (Compass Rule) | Type: {'Closed Loop' if r['closed'] else 'Link'} | "
-        f"Mode: {r['mode'].title()} (DDD.MMSS) | Remaining Misclosure: {r['remaining']:.6f} m"
+        f"Mode: {r['mode'].title()} (DDD.MMSS{', ' + dir_label if r['mode'] == 'angle' else ''}) | "
+        f"Remaining Misclosure: {r['remaining']:.6f} m"
     )
 
     m1, m2, m3, m4, m5, m6 = st.columns(6)
@@ -608,7 +628,7 @@ def _render_traverse():
     with st.expander("📋 Full Closure & Parameter Summary Table", expanded=False):
         st.dataframe(pd.DataFrame(summary(r), columns=['Parameter', 'Result']), use_container_width=True, hide_index=True)
 
-    # --- Side-by-Side Tables (Matches 1D Report Layout) ---
+    # --- Side-by-Side Tables ---
     col_tbl1, col_tbl2 = st.columns([1, 1.35])
     with col_tbl1:
         st.subheader("📍 Adjusted Station Coordinates")
@@ -657,6 +677,7 @@ def _render_traverse():
         key="tr2_pdf"
     )
 
+
 def render_traverse():
     import streamlit as st
     st.session_state["_tr2_output_shown"] = False
@@ -669,5 +690,5 @@ def render_traverse():
             st.subheader("Last completed traverse adjustment")
             st.info("Saved result; it may not match current inputs. Recalculate if inputs changed.")
             st.dataframe(saved[1]["stations"], use_container_width=True, hide_index=True)
-            st.download_button("Download saved PDF report", report[0], report[1]+".pdf",
+            st.download_button("Download saved PDF report", report[0], report[1] + ".pdf",
                                mime="application/pdf", key="tr2_saved_pdf")
