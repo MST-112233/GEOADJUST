@@ -272,13 +272,16 @@ def adjustment_content(result,active,controls,con_mode="",checks=None,conf=.95):
             if not dt.empty: sections.append((f"{series} Constraint Detail: Known, Estimated and Difference",dt.drop(columns=["Constraint"])))
     return stats,sections
 
-def adjustment_artifacts(meta,result,active,controls,con_mode,checks,processing=None):
+def adjustment_artifacts(meta,result,active,controls,con_mode,checks,processing=None,include_loops=True):
     """Adjustment + (optional) processing results: both PDFs and ONE merged CSV in a ZIP."""
     meta=dict(meta); meta["Completed (UTC)"]=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     conf=result["stats"]["Confidence"]
     stats,sections=adjustment_content(result,active,controls,con_mode,checks,conf)
+    if not include_loops:
+        sections = [(title, table) for title, table in sections if title != "Loop Closures"]
+    notes = ADJ_NOTES if include_loops else [ADJ_NOTES[0], "Baseline covariance blocks are treated as independent.", ADJ_NOTES[2]]
     files={};errors={}
-    try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Network Adjustment Report","Geodetic Network Least Squares Adjustment System (3D ECEF Baseline Model)",meta,stats,sections,ADJ_NOTES,"Adjustment Statistical Summary")
+    try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Network Adjustment Report","Geodetic Network Least Squares Adjustment System (3D ECEF Baseline Model)",meta,stats,sections,notes,"Adjustment Statistical Summary")
     except Exception as e: errors["pdf"]=f"{type(e).__name__}: {str(e)[:400]}"
     csv_sections=[("PROJECT",metadata_table(meta))]
     if processing: csv_sections+=processing["csv_sections"]
@@ -288,6 +291,8 @@ def adjustment_artifacts(meta,result,active,controls,con_mode,checks,processing=
                    ("ADJUSTMENT: Observed vector corrections",result["residuals"]),
                    ("ADJUSTMENT: Relative precision of observed lines",relative_precision(result,active,conf)),
                    ("ADJUSTMENT: Loop closures",result["loops"])]
+    if not include_loops:
+        csv_sections = [(title, table) for title, table in csv_sections if title != "ADJUSTMENT: Loop closures"]
     if checks:
         csv_sections+=[("CONSTRAINT CHECKS: Overview",checks["overview"]),("CONSTRAINT CHECKS: Summary (3D vector)",checks["summary"]),
                        ("CONSTRAINT CHECKS: Detail (known - estimated - difference)",checks["detail"])]
