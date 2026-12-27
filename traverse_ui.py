@@ -3,6 +3,7 @@ import math
 from datetime import datetime
 from html import escape as html_escape
 import pandas as pd
+from input_fields import complete, number_example
 from network_2d import adjust_traverse, angle, format_ddd_mmss, fieldbook_columns, normalize_fieldbook, solve_fieldbook
 
 
@@ -205,7 +206,7 @@ def make_pdf(r, project_meta):
     # --- Project Metadata Box ---
     meta_data = [
         [Paragraph("<b>Project Name:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('name', '-'))), stat_label_style),
-         Paragraph("<b>Date:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('date', '-'))), stat_label_style)],
+         Paragraph("<b>Date:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('date') or '-')), stat_label_style)],
         [Paragraph("<b>Instrument:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('instrument', '-'))), stat_label_style),
          Paragraph("<b>Observer:</b>", stat_label_style), Paragraph(html_escape(str(project_meta.get('observer', '-'))), stat_label_style)],
     ]
@@ -409,10 +410,10 @@ def _render_traverse():
     default_observer = st.session_state.get("app_auth", {}).get("username", "Surveyor")
     if "tr2_proj_meta" not in st.session_state:
         st.session_state["tr2_proj_meta"] = {
-            "name": "Traverse Survey 2025",
-            "date": datetime.now().date(),
-            "instrument": "Topcon GTS-235N",
-            "observer": default_observer,
+            "name": "",
+            "date": None,
+            "instrument": "",
+            "observer": "",
         }
 
     # --- Project Settings ---
@@ -420,13 +421,13 @@ def _render_traverse():
     meta = st.session_state["tr2_proj_meta"]
     col_m1, col_m2, col_m3, col_m4 = st.columns(4)
     with col_m1:
-        proj_name = st.text_input("Project Name", value=meta["name"], key="tr2_pname")
+        proj_name = st.text_input("Project Name", placeholder="e.g. Traverse Survey", value=meta["name"], key="tr2_pname")
     with col_m2:
         proj_date = st.date_input("Date", value=meta["date"], key="tr2_pdate")
     with col_m3:
-        proj_inst = st.text_input("Name of Instrument", value=meta["instrument"], key="tr2_pinst")
+        proj_inst = st.text_input("Name of Instrument", placeholder="e.g. Topcon GTS-235N", value=meta["instrument"], key="tr2_pinst")
     with col_m4:
-        proj_obs = st.text_input("Observer", value=meta["observer"], key="tr2_pobs")
+        proj_obs = st.text_input("Observer", placeholder="e.g. Observer name", value=meta["observer"], key="tr2_pobs")
 
     st.session_state["tr2_proj_meta"] = {
         "name": proj_name,
@@ -443,7 +444,7 @@ def _render_traverse():
     with col_cfg3:
         custom_filename_2d = st.text_input(
             "Output Filename Base",
-            value=f"2D_Report_{proj_name.replace(' ', '_')}",
+            value="", placeholder="e.g. 2D_Traversal_Report",
             key="tr2_out_name"
         )
 
@@ -452,16 +453,16 @@ def _render_traverse():
     closed = kind.startswith("Closed")
     st.subheader("Known station coordinates")
     c1, c2, c3 = st.columns(3)
-    start_name = c1.text_input("Known start station", "A", key="tr2_known_start").strip()
-    start = (c2.number_input("Start Easting (m)", value=1000., format="%.3f", key="tr2_e"),
-             c3.number_input("Start Northing (m)", value=1000., format="%.3f", key="tr2_n"))
+    start_name = c1.text_input("Known start station", placeholder="e.g. A", key="tr2_known_start").strip()
+    start = (number_example(c2.number_input, "Start Easting (m)", 1000., format="%.3f", key="tr2_e"),
+             number_example(c3.number_input, "Start Northing (m)", 1000., format="%.3f", key="tr2_n"))
     end = None
     end_name = start_name
     if not closed:
         c1, c2, c3 = st.columns(3)
-        end_name = c1.text_input("Known end station", "E", key="tr2_known_end").strip()
-        end = (c2.number_input("End Easting (m)", value=1100., format="%.3f", key="tr2_ee"),
-               c3.number_input("End Northing (m)", value=1100., format="%.3f", key="tr2_nn"))
+        end_name = c1.text_input("Known end station", placeholder="e.g. E", key="tr2_known_end").strip()
+        end = (number_example(c2.number_input, "End Easting (m)", 1100., format="%.3f", key="tr2_ee"),
+               number_example(c3.number_input, "End Northing (m)", 1100., format="%.3f", key="tr2_nn"))
 
     angle_direction = "clockwise"
     orientation = outgoing = None
@@ -482,10 +483,10 @@ def _render_traverse():
         else:
             st.caption("Enter the known bearing from the start AT to its backsight FROM. For angular closure add a final AT=end, FROM=previous station, TO=known foresight row with blank distance.")
         orientation = st.text_input("Known first-leg bearing (AT → TO)" if closed else "Known start backsight bearing (AT → FROM)",
-                                    "90.0000" if closed else "0.0000", key="tr2_orientation_" + ("closed" if closed else "link"))
+                                    placeholder="e.g. 90.0000" if closed else "e.g. 0.0000", key="tr2_orientation_" + ("closed" if closed else "link"))
         apply_ang = st.checkbox("Apply angular closure adjustment", True, key="tr2_angular")
         if not closed and apply_ang:
-            outgoing = st.text_input("Known end outgoing bearing (AT → TO)", "0.0000", key="tr2_final")
+            outgoing = st.text_input("Known end outgoing bearing (AT → TO)", placeholder="e.g. 0.0000", key="tr2_final")
 
     # Separate manual records by observation type, traverse type and input notation.
     tag = mode + "_" + ("closed" if closed else "link") + "_" + ("dd" if angle_format == "Decimal degrees" else "dms")
@@ -521,7 +522,9 @@ def _render_traverse():
             for col, container in zip(columns, fields):
                 default = start_name if not records and col == ("AT" if mode == "angle" else "FROM") else ""
                 label = col if col not in ("Angle", "Bearing", "Distance") else (col + " (" + angle_format + ")" if col != "Distance" else "Distance (m)")
-                values[col] = container.text_input(label, value=default, key=draft + col)
+                example = {"AT":"e.g. A","FROM":"e.g. BM1","TO":"e.g. CP01","Angle":"e.g. 90.1530" if angle_format=="DDD.MMSS" else "e.g. 90.25833333",
+                           "Bearing":"e.g. 90.1530" if angle_format=="DDD.MMSS" else "e.g. 90.25833333","Distance":"e.g. 100.000"}[col]
+                values[col] = container.text_input(label, value=default, placeholder=example, key=draft + col)
             add = st.form_submit_button("➕ Add Observation Record", use_container_width=True)
         if add:
             try:
@@ -570,7 +573,12 @@ def _render_traverse():
     except ValueError as exc:
         st.error(str(exc)); return
     st.subheader("Live traverse preview")
+    controls_ready = complete(start_name,*start) and (closed or complete(end_name,*end)) and (mode!="angle" or (complete(orientation) and (closed or not apply_ang or complete(outgoing))))
+    if not controls_ready:
+        st.caption("Enter the known station names, coordinates and any required orientation bearings.")
     try:
+        if not controls_ready:
+            raise ValueError("Control inputs are not yet complete.")
         if mode == "bearing":
             preview = df.rename(columns={"FROM": "From", "TO": "To"})
             points, issue = preview_rows(preview, start, mode, None, angle_format, angle_direction)
@@ -589,12 +597,12 @@ def _render_traverse():
     except (ValueError, TypeError, KeyError) as exc:
         st.caption("Preview: " + str(exc))
     signature = repr((proj_name, proj_date, proj_inst, proj_obs, kind, mode, angle_format, angle_direction, start, end, start_name, end_name, orientation, apply_ang, outgoing, df.to_json(orient="split")))
-    if st.button("🚀 Run 2D Bowditch Adjustment", type="primary", use_container_width=True, key="tr2_run", disabled=df.empty):
+    if st.button("🚀 Run 2D Bowditch Adjustment", type="primary", use_container_width=True, key="tr2_run", disabled=df.empty or not controls_ready):
         try:
             r = solve_fieldbook(df, start, end, start_name, end_name, mode, angle_format, orientation, apply_ang, outgoing, angle_direction=angle_direction)
             pdf = make_pdf(r, st.session_state["tr2_proj_meta"])
             st.session_state["tr2_result"] = (signature, r)
-            st.session_state["tr2_result_report"] = (pdf, custom_filename_2d)
+            st.session_state["tr2_result_report"] = (pdf, custom_filename_2d or "2D_Traversal_Report")
             st.success("2D Bowditch Adjustment Complete!")
         except (ValueError, TypeError, OverflowError) as exc:
             st.error(str(exc))
