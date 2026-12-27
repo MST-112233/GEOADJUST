@@ -3,6 +3,7 @@ import hashlib, io, json, threading, time, uuid
 import numpy as np
 import pandas as pd
 import streamlit as st
+from input_fields import complete, number_example
 from workspace_state import saved_uploader, saved_editor, saved_choice, clear_controls, forget
 from network_3d import COLS, normalize_baselines, station_names, loop_closures, adjust_3d_network
 from rinex_processor import file_bytes, inspect_rinex, process_pairs, executable
@@ -72,6 +73,9 @@ def _start_job(sid,sig,ob,nb,solver,plans,settings,atx,aliases,proc_meta,precise
 @st.fragment(run_every=2)
 def _job_monitor(sid):
     """Live progress. Polls every 2 s and triggers one full rerun when the job ends."""
+    from portal_auth import session_authorized
+    if not session_authorized(st.session_state.get("app_auth",{})):
+        st.rerun(); return
     job=_jobs().get(sid)
     if job is None: return
     if job["state"]!="running":
@@ -148,8 +152,10 @@ def first_coords(sessions):
 def control_editor(edges,coords,key,mode_key):
     mode=saved_choice(st.radio, "Adjustment constraint (for the adjusted coordinates)",["Minimum","Maximum"],format_func=lambda x:"Minimum constraint — one fixed station" if x=="Minimum" else "Maximum constraint — multiple fixed stations",
                   horizontal=True,key=mode_key)
-    st.caption("Tick the stations to hold fixed in each constraint column. Defaults are only suggestions. The coordinates here are the KNOWN marker coordinates used for fixing and for the constraint checks, so correct any approximate values.")
-    table=saved_editor(st.data_editor, dms_table(control_defaults(edges,coords)),key=key,hide_index=True,disabled=["Station"],
+    st.caption("Tick the stations to hold fixed in each constraint column. Coordinates read from RINEX are approximate until verified. Select fixed controls explicitly and replace approximate coordinates with independently known values.")
+    base=control_defaults(edges,coords)
+    base[["Minimum","Maximum"]]=False
+    table=saved_editor(st.data_editor, dms_table(base),key=key,hide_index=True,disabled=["Station"],
                          column_config={**coordinate_columns(),
                                         "Minimum":st.column_config.CheckboxColumn("Minimum constraint",help="Fix one station per connected network"),
                                         "Maximum":st.column_config.CheckboxColumn("Maximum constraint",help="Fix several known stations")},use_container_width=True)
@@ -267,11 +273,11 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
 
 def _render_gnss_workflow(observer="",report_context=None):
     a,b,c=st.columns(3)
-    project=a.text_input("Project name","3D GNSS Control Network",key="g3_project")
-    date=b.date_input("Survey date",key="g3_date")
-    frame=c.text_input("Datum","WGS 84",key="g3_datum")
+    project=a.text_input("Project name",placeholder="e.g. 3D GNSS Control Network",key="g3_project")
+    date=b.date_input("Survey date",value=None,key="g3_date")
+    frame=c.text_input("Datum (blank = WGS 84)",placeholder="e.g. WGS 84",key="g3_datum") or "WGS 84"
     mode=saved_choice(st.radio, "Input method",["Import baseline CSV / Excel","Process RINEX observation + navigation"],horizontal=True,key="g3_mode")
-    meta={"Project":project,"Survey date":str(date),"Observer":observer,"Datum":frame,"Input method":mode}
+    meta={"Project":project,"Survey date":str(date) if date is not None else "","Observer":observer,"Datum":frame,"Input method":mode}
     df=None; qc=pd.DataFrame(); source_sig=""; coords={}; constraints=None; occupations=None; save_ids=None; processing_report=None
     if mode.startswith("Import"):
         st.subheader("1. Import baseline vectors")
@@ -409,17 +415,23 @@ def _render_gnss_workflow(observer="",report_context=None):
                 selected_controls=con_table[con_table[con_mode]]
                 explicit_coords={r["Station"]:r[["Latitude","Longitude","Height"]].to_numpy(float) for _,r in selected_controls.iterrows()}
             st.subheader("3. Static processing settings")
+            st.caption("Grey values are examples only. Fill processing settings or explicitly load the recommended settings below.")
+            if st.button("Use recommended processing settings", key="_g3_defaults"):
+                for k,v in {"g3_mask":15,"g3_sat":5,"g3_interval_s":30,"g3_ratio":DEFAULT_AMBIGUITY_RATIO,
+                            "g3_h_flag_c":.05,"g3_h_flag_p":1.,"g3_h_fail_c":.10,"g3_h_fail_p":1.,
+                            "g3_v_flag_c":.10,"g3_v_flag_p":1.,"g3_v_fail_c":.20,"g3_v_fail_p":1.}.items():
+                    st.session_state[k]=v
             a,b,c=st.columns(3)
             freq=saved_choice(a.selectbox, "Frequency",[1,2,3],index=1,key="g3_freq",
                              format_func=lambda x:{1:"Single frequency (L1)",2:"Dual frequency (L1+L2)",3:"Multiple frequencies (L1+L2+L5)"}[x])
-            mask=b.number_input("Elevation mask (°)",0,45,15,key="g3_mask")
+            mask=number_example(b.number_input,"Elevation mask (°)",15,min_value=0,max_value=45,key="g3_mask")
             systems=saved_choice(c.multiselect, "Constellations",["GPS","GLONASS","Galileo","BeiDou","QZSS"],default=["GPS"],key="g3_systems")
             a,b,c=st.columns(3)
-            sat=a.number_input("Minimum satellites",4,40,5,key="g3_sat")
+            sat=number_example(a.number_input,"Minimum satellites",5,min_value=4,max_value=40,key="g3_sat")
             imode=saved_choice(b.selectbox, "Interval",["Auto","Custom"],key="g3_interval_mode",
                               help="Auto picks 5 s (up to 30 min of common data), 15 s (up to 2 h), 30 s (up to 12 h) or 60 s (longer). Custom: minimum 1 s.")
-            isec=c.number_input("Custom interval (s)",1,300,30,1,key="g3_interval_s",disabled=imode=="Auto")
-            interval=0 if imode=="Auto" else int(isec)
+            isec=number_example(c.number_input,"Custom interval (s)",30,min_value=1,max_value=300,step=1,key="g3_interval_s",disabled=imode=="Auto")
+            interval=0 if imode=="Auto" else isec
             a,b,c=st.columns(3)
             solution_type=saved_choice(a.selectbox, "Solution type",["Fixed","Float"],key="g3_soltype",
                                       help="Fixed: integer ambiguities are resolved when possible. Float: the processor is forced to create float solutions only.")
@@ -437,13 +449,16 @@ def _render_gnss_workflow(observer="",report_context=None):
                 for label,key,defs in [("If horizontal precision >","h",((0.05,1.0),(0.10,1.0))),("If vertical precision >","v",((0.10,1.0),(0.20,1.0)))]:
                     c0,c1,c2,c3,c4=st.columns([1.4,1,1,1,1])
                     c0.markdown(f"**{label}**")
-                    fc=c1.number_input("Flag (m)",0.0,10.0,defs[0][0],0.005,format="%.3f",key=f"g3_{key}_flag_c")
-                    fp=c2.number_input("Flag (ppm)",0.0,100.0,defs[0][1],0.5,key=f"g3_{key}_flag_p")
-                    lc=c3.number_input("Fail (m)",0.0,10.0,defs[1][0],0.005,format="%.3f",key=f"g3_{key}_fail_c")
-                    lp=c4.number_input("Fail (ppm)",0.0,100.0,defs[1][1],0.5,key=f"g3_{key}_fail_p")
+                    fc=number_example(c1.number_input,"Flag (m)",defs[0][0],min_value=0.0,max_value=10.0,step=0.005,format="%.3f",key=f"g3_{key}_flag_c")
+                    fp=number_example(c2.number_input,"Flag (ppm)",defs[0][1],min_value=0.0,max_value=100.0,step=0.5,key=f"g3_{key}_flag_p")
+                    lc=number_example(c3.number_input,"Fail (m)",defs[1][0],min_value=0.0,max_value=10.0,step=0.005,format="%.3f",key=f"g3_{key}_fail_c")
+                    lp=number_example(c4.number_input,"Fail (ppm)",defs[1][1],min_value=0.0,max_value=100.0,step=0.5,key=f"g3_{key}_fail_p")
                     crit[f"{key}_flag"]=(fc,fp); crit[f"{key}_fail"]=(lc,lp)
-                ratio=st.number_input("Ambiguity validation ratio (RTKLIB)",1.5,10.0,DEFAULT_AMBIGUITY_RATIO,0.5,key="g3_ratio",
+                ratio=number_example(st.number_input,"Ambiguity validation ratio (RTKLIB)",DEFAULT_AMBIGUITY_RATIO,min_value=1.5,max_value=10.0,step=0.5,key="g3_ratio",
                                       help="Ratio of the best two integer candidates. RTKLIB default 3.0; lower values fix more baselines but accept weaker fixes.")
+            if not complete(mask,sat,interval,ratio,*[v for pair in crit.values() for v in pair]):
+                st.info("Complete numeric processing settings before processing.")
+                return
             involved={i for pair in plans for i in (pair["a"],pair["b"]) if i is not None}
             bases={pair["a"] for pair in plans if pair["a"] is not None}
             issues=[f"{solver.loc[i,'Station']}: {height_errors[i]}" for i in sorted(involved) if i in height_errors]
