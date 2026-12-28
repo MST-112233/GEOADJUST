@@ -167,7 +167,11 @@ def report_pdf(title, subtitle, meta, stats, sections, notes=(), stats_title="Su
     from reportlab.pdfbase.pdfmetrics import stringWidth
 
     buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=letter, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=40, title=title)
+    doc = SimpleDocTemplate(
+        buf, pagesize=letter,
+        rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=40,
+        title=title,
+    )
     st = getSampleStyleSheet()
     t_title = ParagraphStyle("T3", parent=st["Heading1"], fontSize=18, textColor=colors.HexColor(BLUE), alignment=1, spaceAfter=4)
     t_sub = ParagraphStyle("S3", parent=st["Normal"], fontSize=9, textColor=colors.HexColor("#555555"), alignment=1, spaceAfter=12)
@@ -196,8 +200,10 @@ def report_pdf(title, subtitle, meta, stats, sections, notes=(), stats_title="Su
         for i in range(0, len(items), 2):
             a = items[i]
             b = items[i + 1] if i + 1 < len(items) else ("", "")
-            grid.append([P(str(a[0]) + ":"), P(_fmt(a[1], a[0])),
-                         P((str(b[0]) + ":") if b[0] else ""), P(_fmt(b[1], b[0]) if b[0] else "")])
+            grid.append([
+                P(str(a[0]) + ":"), P(_fmt(a[1], a[0])),
+                P((str(b[0]) + ":") if b[0] else ""), P(_fmt(b[1], b[0]) if b[0] else ""),
+            ])
         g = Table(grid, colWidths=[140, 130, 140, 130])
         g.setStyle(TableStyle([
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
@@ -226,11 +232,17 @@ def report_pdf(title, subtitle, meta, stats, sections, notes=(), stats_title="Su
             cell = ParagraphStyle("C3", parent=st["Normal"], fontSize=size, leading=size + 1.4, alignment=1)
             hdr = ParagraphStyle("H3", parent=cell, textColor=colors.whitesmoke, fontName="Helvetica-Bold")
             data = [[Paragraph(escape(str(c)), hdr) for c in piece.columns]]
-            data += [[Paragraph(escape(_fmt(v, c)), cell) for c, v in zip(piece.columns, r)] for r in piece.itertuples(index=False, name=None)]
+            data += [
+                [Paragraph(escape(_fmt(v, c)), cell) for c, v in zip(piece.columns, r)]
+                for r in piece.itertuples(index=False, name=None)
+            ]
             w = []
             for c in piece.columns:
                 samples = [_fmt(x, c) for x in piece[c].head(80)]
-                longest = max([stringWidth(word, "Helvetica-Bold", size) for word in str(c).split()] + [min(stringWidth(x, "Helvetica", size), 170) for x in samples])
+                longest = max(
+                    [stringWidth(word, "Helvetica-Bold", size) for word in str(c).split()]
+                    + [min(stringWidth(x, "Helvetica", size), 170) for x in samples]
+                )
                 w.append(max(24, longest + 6))
             w = [doc.width * x / sum(w) for x in w]
             tb = LongTable(data, repeatRows=1, colWidths=w)
@@ -328,19 +340,40 @@ def processing_artifacts(meta, baselines, qc, logs, stations, signature=""):
         ("BASELINE PROCESSING: Station and antenna details", stations.drop(columns=["X", "Y", "Z"], errors="ignore")),
     ]
     try:
-        files["pdf"] = report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report", "GNSS Baseline Processing System (RTKLIB Relative Static)", meta, stats, sections, PROC_NOTES, "Baseline Processing Summary")
+        files["pdf"] = report_pdf(
+            "GEOADJUST — 3D GNSS Baseline Processing Report",
+            "GNSS Baseline Processing System (RTKLIB Relative Static)",
+            meta, stats, sections, PROC_NOTES, "Baseline Processing Summary",
+        )
     except Exception as e:
         errors["pdf"] = f"{type(e).__name__}: {str(e)[:400]}"
         try:
-            files["pdf"] = report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report (compact)", "GNSS Baseline Processing System", meta, stats, [("Quality Decisions", qc.reindex(columns=["ID", "From", "To", "Result", "Reason"]))], PROC_NOTES)
+            files["pdf"] = report_pdf(
+                "GEOADJUST — 3D GNSS Baseline Processing Report (compact)",
+                "GNSS Baseline Processing System",
+                meta, stats, [("Quality Decisions", qc.reindex(columns=["ID", "From", "To", "Result", "Reason"]))], PROC_NOTES,
+            )
         except Exception as e2:
             errors["pdf_compact"] = f"{type(e2).__name__}: {str(e2)[:400]}"
     try:
         files["csv"] = merged_csv([("PROJECT", metadata_table(meta))] + csv_sections)
     except Exception as e:
         errors["csv"] = f"{type(e).__name__}: {str(e)[:300]}"
-    files["zip"] = _bundle({"GEOADJUST_baseline_processing_report.pdf": files.get("pdf"), "GEOADJUST_baseline_processing_results.csv": files.get("csv")}, logs)
-    return {"signature": signature, "meta": meta, "counts": counts, "summary": summary, "qc": qc, "files": files, "errors": errors, "csv_sections": csv_sections, "logs": logs}
+    files["zip"] = _bundle(
+        {"GEOADJUST_baseline_processing_report.pdf": files.get("pdf"), "GEOADJUST_baseline_processing_results.csv": files.get("csv")},
+        logs,
+    )
+    return {
+        "signature": signature,
+        "meta": meta,
+        "counts": counts,
+        "summary": summary,
+        "qc": qc,
+        "files": files,
+        "errors": errors,
+        "csv_sections": csv_sections,
+        "logs": logs,
+    }
 
 
 def _bundle(entries, logs=None):
@@ -374,7 +407,9 @@ def adjustment_content(result, active, controls, con_mode="", checks=None, conf=
     ).copy()
 
     # 3. Output data: adjusted final coordinates
-    output_df = stations[["Station", "Status", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]].copy()
+    output_df = stations[
+        ["Station", "Status", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]
+    ].copy()
     output_df = output_df.rename(columns={"Latitude (deg)": "Latitude", "Longitude (deg)": "Longitude"})
     output_df = _dms_columns(output_df)
 
@@ -431,3 +466,4 @@ def adjustment_artifacts(meta, result, active, controls, con_mode, checks=None, 
     if processing:
         entries = {"GEOADJUST_baseline_processing_report.pdf": processing["files"].get("pdf"), **entries}
     files["zip"] = _bundle(entries, processing["logs"] if processing else None)
+    return {"files": files, "errors": errors}
