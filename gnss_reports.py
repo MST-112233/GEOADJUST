@@ -179,50 +179,82 @@ PROC_NOTES=["Coordinates are marker coordinates on the WGS 84 ellipsoid; no datu
             "RMS is the root-mean-square of carrier-phase residuals reported by RTKLIB for the epochs used.",
             "Baseline pairs are processed individually; baselines sharing an occupation may be correlated. Nominal antenna geometry does not provide PCV."]
 
-def processing_content(baselines,qc,stations,summary):
-    res=qc["Result"]
-    acc=int((res=="Accepted").sum()); rej=int((res=="Rejected").sum()); npr=len(qc)-acc-rej
-    qual=qc["Quality"]
-    flagged=int((qc["Acceptance"]=="Flag").sum()) if "Acceptance" in qc else 0
-    stats=[("Baselines Requested",len(qc)),("Baselines Accepted",acc),("Baselines Rejected",rej),("Baselines Not Processed",npr),
-           ("Fixed Solutions",int((qual=="Fixed").sum())),("Float Solutions",int((qual=="Float").sum())),("Flagged (precision)",flagged)]
-    qc2=qc.copy(); qc2["Observation"]=qc2["From"].astype(str)+" --- "+qc2["To"].astype(str)
-    st=stations.rename(columns={"Method":"Antenna method","Measured (m)":"Antenna height (m)","Up":"Solver Up (m)"})
-    coords=_dms_columns(stations).reindex(columns=["Station","Filename","Latitude","Longitude","Height"]).rename(columns={"Height":"Ellipsoidal h (m)"})
-    sections=[
-        ("Baseline Processing Results",summary.reindex(columns=["Observation","Solution type","Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)","Acceptance","Session","Ratio"])),
-        ("Quality Decisions",qc2.reindex(columns=["ID","Session","Observation","Result","Quality","Acceptance","Strategy","Ratio","Satellites","Interval (s)","Acceptance note","Reason"])),
-        ("Station Coordinates (Input Marker Positions)",coords),
-        ("Antenna Height and Calibration",st.reindex(columns=["Station","Filename","Receiver","Antenna","Antenna serial","Antenna method","Antenna height (m)","ARP (m)","Solver Up (m)","Calibration"])),
-        ("Observed Vectors (m) and Covariance Components (m²)",baselines.reindex(columns=["ID","From","To","dX","dY","dZ","Var_dX","Cov_dXdY","Cov_dXdZ","Var_dY","Cov_dYdZ","Var_dZ"]))]
-    return stats,sections,{"Requested":len(qc),"Accepted":acc,"Rejected":rej,"Not processed":npr}
+def adjustment_content(result, active, controls, con_mode="", checks=None, conf=0.95):
+    """Simplified report content: fixed stations, input baselines, and final adjusted coordinates."""
+    stations = result["stations"]
+    fixed_names = set(stations.loc[stations["Status"] == "Fixed", "Station"])
 
-def processing_artifacts(meta,baselines,qc,logs,stations,signature=""):
-    """Completed-run snapshot. Each exporter is isolated, so one failure never hides the rest."""
-    meta=dict(meta); meta["Completed (UTC)"]=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    qc=qc.copy(); baselines=baselines.copy(); stations=stations.copy()
-    for c in ["ID","Session","From","To","Result","Quality","Ratio","Satellites","Max XYZ SD (m)","Reason"]:
-        if c not in qc: qc[c]=pd.Series(index=qc.index,dtype=object)
-    files={};errors={}
-    try: summary=vector_summary(baselines,qc,stations)
+    # 1. Fixed stations with coordinates (ECEF + Ellipsoidal)
+    fixed_df = stations[stations["Station"].isin(fixed_names)][
+        ["Station", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]
+    ].copy()
+    fixed_df = fixed_df.rename(columns={"Latitude (deg)": "Latitude", "Longitude (deg)": "Longitude"})
+    fixed_df = _dms_columns(fixed_df)
+
+    # 2. Input baseline data
+    input_df = active.reindex(
+        columns=["From", "To", "dX", "dY", "dZ", "Var_dX", "Cov_dXdY", "Cov_dXdZ", "Var_dY", "Cov_dYdZ", "Var_dZ"]
+    ).copy()
+
+    # 3. Output data: adjusted final coordinates
+    output_df = stations[["Station", "Status", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]].copy()
+    output_df = output_df.rename(columns={"Latitude (deg)": "Latitude", "Longitude (deg)": "Longitude"})
+    output_df = _dms_columns(output_df)
+
+    stats = [
+        ("Number of Stations", result["stats"]["Stations"]),
+        ("Number of Baselines", result["stats"]["Baselines"]),
+        ("Fixed Stations", result["stats"]["Fixed stations"]),
+        ("Unknown Stations", result["stats"]["Unknown parameters"] // 3),
+    ]
+
+    sections = [
+        ("Fixed Station(s) and Coordinates", fixed_df),
+        ("Input Data (Observed Baselines)", input_df),
+        ("Output Data (Adjusted Final Coordinates)", output_df),
+    ]
+    return stats, sections
+
+
+def adjustment_artifacts(meta, result, active, controls, con_mode, checks=None, processing=None, include_loops=False):
+    """Simplified PDF and CSV containing only fixed stations, input data, and output coordinates."""
+    meta = dict(meta)
+    meta["Completed (UTC)"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    stats, sections = adjustment_content(result, active, controls, con_mode, checks)
+    notes = ["Coordinates are marker coordinates on the WGS 84 ellipsoid (ECEF metres and DMS)."]
+
+    files = {}
+    errors = {}
+    try:
+        files["pdf"] = report_pdf(
+            "GEOADJUST — 3D GNSS Network Adjustment Report",
+            "Adjusted Final Coordinates Summary",
+            meta,
+            stats,
+            sections,
+            notes,
+            "Summary",
+        )
     except Exception as e:
-        summary=pd.DataFrame(columns=["Observation","Solution type","Horiz. precision (95%) (m)","Vert. precision (95%) (m)","RMS (m)","Length (m)"])
-        errors["summary"]=f"{type(e).__name__}: {str(e)[:400]}"
-    stats,sections,counts=processing_content(baselines,qc,stations,summary)
-    csv_sections=[("BASELINE PROCESSING: Results",summary),("BASELINE PROCESSING: Quality decisions",qc),
-                  ("BASELINE PROCESSING: Observed vectors and covariance",baselines),
-                  ("BASELINE PROCESSING: Station and antenna details",stations.drop(columns=["X","Y","Z"],errors="ignore"))]
-    try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report","GNSS Baseline Processing System (RTKLIB Relative Static)",meta,stats,sections,PROC_NOTES,"Baseline Processing Summary")
+        errors["pdf"] = f"{type(e).__name__}: {str(e)[:400]}"
+
+    csv_sections = [("PROJECT", metadata_table(meta))]
+    for title, table in sections:
+        csv_sections.append((title, table))
+
+    try:
+        files["csv"] = merged_csv(csv_sections)
     except Exception as e:
-        errors["pdf"]=f"{type(e).__name__}: {str(e)[:400]}"
-        try: files["pdf"]=report_pdf("GEOADJUST — 3D GNSS Baseline Processing Report (compact)","GNSS Baseline Processing System",meta,stats,
-                  [("Quality Decisions",qc.reindex(columns=["ID","From","To","Result","Reason"]))],PROC_NOTES)
-        except Exception as e2: errors["pdf_compact"]=f"{type(e2).__name__}: {str(e2)[:400]}"
-    try: files["csv"]=merged_csv([("PROJECT",metadata_table(meta))]+csv_sections)
-    except Exception as e: errors["csv"]=f"{type(e).__name__}: {str(e)[:300]}"
-    files["zip"]=_bundle({"GEOADJUST_baseline_processing_report.pdf":files.get("pdf"),"GEOADJUST_baseline_processing_results.csv":files.get("csv")},logs)
-    return {"signature":signature,"meta":meta,"counts":counts,"summary":summary,"qc":qc,"files":files,"errors":errors,
-            "csv_sections":csv_sections,"logs":logs}
+        errors["csv"] = f"{type(e).__name__}: {str(e)[:300]}"
+
+    entries = {
+        "GEOADJUST_3D_adjustment_report.pdf": files.get("pdf"),
+        "GEOADJUST_3D_results.csv": files.get("csv"),
+    }
+    if processing:
+        entries = {"GEOADJUST_baseline_processing_report.pdf": processing["files"].get("pdf"), **entries}
+    files["zip"] = _bundle(entries, processing["logs"] if processing else None)
+    return {"files": files, "errors": errors}
 
 def _bundle(entries,logs=None):
     """ZIP with the given {name: bytes} entries (None skipped) plus solver logs."""
