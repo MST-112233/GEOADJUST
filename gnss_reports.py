@@ -144,7 +144,7 @@ def _fmt(x, col=""):
 _KEYS = {"ID", "Station", "From", "To", "Case", "Observation", "Fixed station(s)"}
 
 
-def _chunks(df, max_cols=9):
+def _chunks(df, max_cols=11):
     """Split a wide table into portrait-friendly pieces sharing the leading key columns."""
     cols = list(df.columns)
     if len(cols) <= max_cols:
@@ -207,15 +207,23 @@ def report_pdf(title, subtitle, meta, stats, sections, notes=(), stats_title="Su
         ]))
         story += [g, Spacer(1, 10)]
 
-    def add_table(name, df):
+   def add_table(name, df):
         if df is None or df.empty:
             return
-        pieces = _chunks(df)
+        pieces = _chunks(df, max_cols=11)
         for n, piece in enumerate(pieces):
             head = name if len(pieces) == 1 else f"{name} ({n+1}/{len(pieces)})"
             story.append(Paragraph(f"<b>{escape(head)}</b>", st["Heading2"]))
-            size = 8 if len(piece.columns) <= 7 else 7.5
-            cell = ParagraphStyle("C3", parent=st["Normal"], fontSize=size, leading=size + 1.6, alignment=1)
+            if len(piece.columns) >= 10:
+                size = 5.5
+                pad = 2
+            elif len(piece.columns) <= 7:
+                size = 8
+                pad = 4
+            else:
+                size = 7.5
+                pad = 4
+            cell = ParagraphStyle("C3", parent=st["Normal"], fontSize=size, leading=size + 1.4, alignment=1)
             hdr = ParagraphStyle("H3", parent=cell, textColor=colors.whitesmoke, fontName="Helvetica-Bold")
             data = [[Paragraph(escape(str(c)), hdr) for c in piece.columns]]
             data += [[Paragraph(escape(_fmt(v, c)), cell) for c, v in zip(piece.columns, r)] for r in piece.itertuples(index=False, name=None)]
@@ -223,15 +231,17 @@ def report_pdf(title, subtitle, meta, stats, sections, notes=(), stats_title="Su
             for c in piece.columns:
                 samples = [_fmt(x, c) for x in piece[c].head(80)]
                 longest = max([stringWidth(word, "Helvetica-Bold", size) for word in str(c).split()] + [min(stringWidth(x, "Helvetica", size), 170) for x in samples])
-                w.append(max(34, longest + 12))
+                w.append(max(24, longest + 6))
             w = [doc.width * x / sum(w) for x in w]
             tb = LongTable(data, repeatRows=1, colWidths=w)
             tb.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(BLUE)),
                 ("ALIGN", (0, 0), (-1, -1), "CENTER"),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), pad),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), pad),
+                ("LEFTPADDING", (0, 0), (-1, -1), pad),
+                ("RIGHTPADDING", (0, 0), (-1, -1), pad),
                 ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
                 ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9F9F9")]),
             ]))
