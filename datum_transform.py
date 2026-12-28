@@ -14,7 +14,7 @@ else:
 # Refer to GDTS 4.0 & PKPUP 3/2021
 # Ellipsoid Parameters (a = Semi-major axis (m), inv_f = Inverse Flattening 1/f)
 ELLIPSOIDS = {
-    "GRS80": {"a": 6378137.0, "inv_f": 298.257222101},
+    "GRS80": {"a": 6378137.0, "inv_f": 298.2572221},
     "WGS84": {"a": 6378137.0, "inv_f": 298.257223563},
     "Modified Everest (Peninsular Malaysia)": {"a": 6377304.063, "inv_f": 300.8017},
     "Modified Everest (East Malaysia)": {"a": 6377298.556, "inv_f": 300.8017},
@@ -46,8 +46,8 @@ RSO_PARAMS = {
         "ellipsoid": "GRS80",
         "lat_0": 4.0,
         "lon_0": 102.25,
-        "alpha_c": 323.025796466667,
-        "gamma_c": 323.130102361111,
+        "alpha_c": 323.0 + (1.0 / 60.0) + (32.86728 / 3600.0),  # 323° 01' 32.86728"
+        "gamma_c": -math.degrees(math.asin(0.6)),               # -sin^-1(0.6) = -36.869897645844° (323.130102354156°)
         "k0": 0.99984,
         "FE": 804671.0,
         "FN": 0.0,
@@ -106,10 +106,12 @@ def round_half_up(value, decimals=3):
     quantum = Decimal("1").scaleb(-decimals)
     return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP))
 
+
 def dms_to_deg(deg: int, minute: int, sec: float) -> float:
     """Converts Degrees, Minutes, Seconds to Decimal Degrees."""
     sign = -1 if deg < 0 else 1
     return sign * (abs(deg) + minute / 60.0 + sec / 3600.0)
+
 
 def deg_to_dms(decimal_deg: float):
     """Converts Decimal Degrees to (Degrees, Minutes, Seconds)."""
@@ -122,6 +124,7 @@ def deg_to_dms(decimal_deg: float):
     minute = int(remainder)
     sec = (remainder - minute) * 60
     return deg * sign, minute, round(sec, 4)
+
 
 def geo_to_cartesian(lat_deg: float, lon_deg: float, h: float, ellipsoid_name: str):
     """Converts Geographical (Lat, Lon, Ellipsoidal Height) to Cartesian (X, Y, Z)."""
@@ -140,6 +143,7 @@ def geo_to_cartesian(lat_deg: float, lon_deg: float, h: float, ellipsoid_name: s
     Z = (N * (1 - e2) + h) * math.sin(phi)
 
     return round(X, 4), round(Y, 4), round(Z, 4)
+
 
 def cartesian_to_geo(X: float, Y: float, Z: float, ellipsoid_name: str):
     """Converts Cartesian (X, Y, Z) to Geographical (Lat, Lon, Ellipsoidal Height)."""
@@ -164,6 +168,7 @@ def cartesian_to_geo(X: float, Y: float, Z: float, ellipsoid_name: str):
 
     return math.degrees(phi), math.degrees(lam), round(h, 4)
 
+
 def bursa_wolf_transform(lat_deg: float, lon_deg: float, h: float, module_key: str):
     """3D Bursa-Wolf Datum Transformation execution."""
     X, Y, Z = geo_to_cartesian(lat_deg, lon_deg, h, "GRS80")
@@ -184,6 +189,7 @@ def bursa_wolf_transform(lat_deg: float, lon_deg: float, h: float, module_key: s
 
     return lat_out, lon_out, h_out
 
+
 def _require_pyproj():
     """Ensure the standards-based projection engine is available."""
     if CRS is None or Transformer is None or Proj is None:
@@ -191,10 +197,11 @@ def _require_pyproj():
             "pyproj is required for projection. Install it with: pip install pyproj"
         ) from _PYPROJ_IMPORT_ERROR
 
+
 def _build_rso_crs(params):
     _require_pyproj()
     ellipsoid = params.get("ellipsoid", "GRS80")
-    ellps_token = "GRS80" if ellipsoid == "GRS80" else ("WGS84" if ellipsoid == "WGS84" else None)
+    ellps_token = "WGS84" if ellipsoid == "WGS84" else None
     parts = [
         "+proj=omerc",
         "+no_uoff",
@@ -214,35 +221,36 @@ def _build_rso_crs(params):
     parts.extend(["+units=m", "+no_defs", "+type=crs"])
     return CRS.from_proj4(" ".join(parts))
 
+
 def _rso_transformers(rso_param_set="Peninsular Malaysia Geocentric RSO", custom_params=None):
     _require_pyproj()
     params = custom_params if custom_params else RSO_PARAMS.get(
         rso_param_set, RSO_PARAMS["Peninsular Malaysia Geocentric RSO"]
     )
-    if custom_params is None and rso_param_set == "Peninsular Malaysia Geocentric RSO":
-        geographic_crs = CRS.from_epsg(4742)
-        projected_crs = CRS.from_epsg(3375)
-    else:
-        projected_crs = _build_rso_crs(params)
-        if params.get("ellipsoid", "GRS80") == "GRS80":
-            geographic_crs = CRS.from_epsg(4742)
-        else:
-            ell = ELLIPSOIDS[params["ellipsoid"]]
-            geographic_crs = CRS.from_proj4(
-                f"+proj=longlat +a={ell['a']} +rf={ell['inv_f']} +no_defs +type=crs"
-            )
-    return Transformer.from_crs(geographic_crs, projected_crs, always_xy=True), Transformer.from_crs(projected_crs, geographic_crs, always_xy=True)
+    projected_crs = _build_rso_crs(params)
+    ell = ELLIPSOIDS[params.get("ellipsoid", "GRS80")]
+    geographic_crs = CRS.from_proj4(
+        f"+proj=longlat +a={ell['a']} +rf={ell['inv_f']} +no_defs +type=crs"
+    )
+    return (
+        Transformer.from_crs(geographic_crs, projected_crs, always_xy=True),
+        Transformer.from_crs(projected_crs, geographic_crs, always_xy=True),
+    )
+
 
 def _peninsula_rso_proj():
     _require_pyproj()
+    ref = RSO_PARAMS["Peninsular Malaysia Geocentric RSO"]
+    ell = ELLIPSOIDS[ref["ellipsoid"]]
     return Proj(
-        "+proj=omerc +no_uoff "
-        "+lat_0=4 +lonc=102.25 "
-        "+alpha=323.025796466667 "
-        "+gamma=323.130102361111 "
-        "+k=0.99984 +x_0=804671 +y_0=0 "
-        "+ellps=GRS80 +units=m +no_defs"
+        f"+proj=omerc +no_uoff "
+        f"+lat_0={ref['lat_0']} +lonc={ref['lon_0']} "
+        f"+alpha={ref['alpha_c']} "
+        f"+gamma={ref['gamma_c']} "
+        f"+k={ref['k0']} +x_0={ref['FE']} +y_0={ref['FN']} "
+        f"+a={ell['a']} +rf={ell['inv_f']} +units=m +no_defs"
     )
+
 
 def _is_standard_peninsula_rso(rso_param_set, custom_params):
     if custom_params is None:
@@ -257,6 +265,7 @@ def _is_standard_peninsula_rso(rso_param_set, custom_params):
     except (KeyError, TypeError, ValueError):
         return False
 
+
 def latlon_to_rso(lat_deg, lon_deg, rso_param_set="Peninsular Malaysia Geocentric RSO", custom_params=None):
     lat, lon = float(lat_deg), float(lon_deg)
     if _is_standard_peninsula_rso(rso_param_set, custom_params):
@@ -266,6 +275,7 @@ def latlon_to_rso(lat_deg, lon_deg, rso_param_set="Peninsular Malaysia Geocentri
         easting, northing = forward.transform(lon, lat)
     return round_half_up(float(easting), 3), round_half_up(float(northing), 3)
 
+
 def rso_to_latlon(easting, northing, rso_param_set="Peninsular Malaysia Geocentric RSO", custom_params=None):
     E, N = float(easting), float(northing)
     if _is_standard_peninsula_rso(rso_param_set, custom_params):
@@ -274,6 +284,7 @@ def rso_to_latlon(easting, northing, rso_param_set="Peninsular Malaysia Geocentr
         _, inverse = _rso_transformers(rso_param_set, custom_params)
         lon_deg, lat_deg = inverse.transform(E, N)
     return round(float(lat_deg), 8), round(float(lon_deg), 8)
+
 
 def _get_cassini_crs(state):
     """Build a rigorous Cassini-Soldner CRS using pyproj for the requested state."""
@@ -289,6 +300,7 @@ def _get_cassini_crs(state):
         f"+units=m +no_defs +type=crs"
     )
     return CRS.from_proj4(proj_str)
+
 
 def latlon_to_cassini(lat_deg, lon_deg, state):
     """Rigorous Cassini-Soldner Forward Projection (Lat/Lon -> Easting/Northing) using pyproj."""
@@ -307,6 +319,7 @@ def latlon_to_cassini(lat_deg, lon_deg, state):
     easting, northing = transformer.transform(lon, lat)
     
     return round_half_up(float(easting), 3), round_half_up(float(northing), 3)
+
 
 def cassini_to_latlon(easting, northing, state):
     """Rigorous Cassini-Soldner Inverse Projection (Easting/Northing -> Lat/Lon) using pyproj."""
