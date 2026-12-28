@@ -81,7 +81,7 @@ def _job_monitor(sid):
     if job["state"]!="running":
         st.rerun(); return
     total=max(1,job["total"]); done=job["done"]
-    st.progress(min(1.,done/total),text=f"RTKLIB: {done} of {job['total']} baselines finished · {int(time.time()-job['started'])} s elapsed")
+    st.progress(min(1.,done/total),text=f"RTKLIB: {done} of {job['total']} s finished · {int(time.time()-job['started'])} s elapsed")
     if job["rows"]:
         st.dataframe(pd.DataFrame(job["rows"]).reindex(columns=["ID","From","To","Result","Reason"]),hide_index=True,use_container_width=True)
 
@@ -115,7 +115,7 @@ def map_network(coords,edges,controls=None):
     loc=valid.set_index("Station")
     fig=go.Figure()
     edges=edges.copy()
-    if "Session" not in edges: edges["Session"]="Imported baselines"
+    if "Session" not in edges: edges["Session"]="Imported s"
     for j,(session,g) in enumerate(edges.groupby("Session",sort=True)):
         x=[];y=[];labels=[]
         for _,r in g.iterrows():
@@ -350,12 +350,18 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
         except Exception as exc:
             st.error(f"Adjustment failed: {exc}")
 
-    saved = st.session_state.get("g3_adjusted")
+saved = st.session_state.get("g3_adjusted")
     if saved and saved[0] == sig:
         context["adjustment_shown"] = True
-        st.subheader("Adjustment report")
+        st.subheader("Adjusted Final Coordinates")
         direct_adjustment_downloads(saved[3], "g3_direct_download")
-        st.dataframe(saved[1]["stations"], hide_index=True, use_container_width=True)
+        st.dataframe(
+            saved[1]["stations"][
+                ["Station", "Status", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
 
 def _render_gnss_workflow(observer="",report_context=None):
     a,b,c=st.columns(3)
@@ -739,13 +745,24 @@ def render_gnss(observer=""):
             with previous_report_slot.container():
                 processing_downloads(report,last=True)
 
-        saved = st.session_state.get("g3_adjusted")
+       saved = st.session_state.get("g3_adjusted")
         if saved and not context["adjustment_shown"]:
             _, result, checks, art = saved
             st.subheader("Last completed 3D adjustment")
             st.info("Saved result; it may not match the current inputs. Run adjustment again for changed inputs.")
-            st.dataframe(result["stations"], hide_index=True, use_container_width=True)
+            st.dataframe(
+                result["stations"][
+                    ["Station", "Status", "X (m)", "Y (m)", "Z (m)", "Latitude (deg)", "Longitude (deg)", "Ellipsoidal h (m)"]
+                ],
+                hide_index=True,
+                use_container_width=True,
+            )
             direct_adjustment_downloads(art, "g3_saved_download")
-            if "zip" in art["files"] and str(st.session_state.get("g3_mode","")).startswith("Process"):
-                st.download_button("Download saved 3D adjustment (ZIP)", art["files"]["zip"],
-                                   "GEOADJUST_3D_results.zip", mime="application/zip", key="g3_saved_adjustment_zip")
+            if "zip" in art["files"] and str(st.session_state.get("g3_mode", "")).startswith("Process"):
+                st.download_button(
+                    "Download saved 3D adjustment (ZIP)",
+                    art["files"]["zip"],
+                    "GEOADJUST_3D_results.zip",
+                    mime="application/zip",
+                    key="g3_saved_adjustment_zip",
+                )
