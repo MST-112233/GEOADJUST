@@ -368,6 +368,9 @@ def processing_downloads(report, last=False, sig=""):
 
 
 def direct_adjustment_downloads(art, key_prefix):
+    if not isinstance(art, dict) or "files" not in art:
+        st.warning("Report files are unavailable for this cached result. Click 'Run adjustment' again to regenerate.")
+        return
     files = art["files"]
     a, b = st.columns(2)
     if "pdf" in files:
