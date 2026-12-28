@@ -241,29 +241,115 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
     st.caption(f"{len(df)} baseline vectors imported · {len(station_names(df))} stations")
     st.dataframe(df, hide_index=True, use_container_width=True)
     st.subheader("Known control coordinates")
-    st.caption("Tick each independently known station to hold fixed and enter latitude, longitude and ellipsoidal height. At least one fixed control is required in every connected component.")
+
+    coord_fmt = saved_choice(
+        st.radio,
+        "Control coordinate format",
+        ["Latitude, Longitude, Height", "ECEF X, Y, Z (m)"],
+        horizontal=True,
+        key="g3_direct_coord_fmt",
+    )
+
     names = station_names(df)
-    base = pd.DataFrame({"Station":names, "Fixed":False, "Latitude":"", "Longitude":"", "Height":np.nan})
-    table = saved_editor(st.data_editor, base, key="g3_direct_controls_"+digest(source_sig)[:16],
-                         hide_index=True, disabled=["Station"], use_container_width=True,
-                         column_config={**coordinate_columns(), "Fixed":st.column_config.CheckboxColumn("Known / fixed")})
-    conf = .95
+    conf = 0.95
     fixed = {}
-    try:
-        controls = decimal_table(table)
-        fixed = fixed_controls(controls, df, "Fixed")
-    except Exception as exc:
-        st.info(str(exc))
-    sig = digest(source_sig, table.to_csv(index=False), meta, "direct_import_v2")
+    controls = None
+
+    if coord_fmt == "Latitude, Longitude, Height":
+        st.caption(
+            "Tick each independently known station to hold fixed and enter latitude, longitude "
+            "and ellipsoidal height. At least one fixed control is required in every connected component."
+        )
+        base = pd.DataFrame(
+            {"Station": names, "Fixed": False, "Latitude": "", "Longitude": "", "Height": np.nan}
+        )
+        table = saved_editor(
+            st.data_editor,
+            base,
+            key="g3_direct_controls_llh_" + digest(source_sig)[:16],
+            hide_index=True,
+            disabled=["Station"],
+            use_container_width=True,
+            column_config={
+                **coordinate_columns(),
+                "Fixed": st.column_config.CheckboxColumn("Known / fixed"),
+            },
+        )
+        try:
+            controls = decimal_table(table)
+            fixed = fixed_controls(controls, df, "Fixed")
+        except Exception as exc:
+            st.info(str(exc))
+    else:
+        st.caption(
+            "Tick each independently known station to hold fixed and enter Earth-centred "
+            "Cartesian X, Y, Z coordinates in metres. At least one fixed control is required "
+            "in every connected component."
+        )
+        base = pd.DataFrame(
+            {"Station": names, "Fixed": False, "X (m)": np.nan, "Y (m)": np.nan, "Z (m)": np.nan}
+        )
+        table = saved_editor(
+            st.data_editor,
+            base,
+            key="g3_direct_controls_xyz_" + digest(source_sig)[:16],
+            hide_index=True,
+            disabled=["Station"],
+            use_container_width=True,
+            column_config={
+                "Fixed": st.column_config.CheckboxColumn("Known / fixed"),
+                "X (m)": st.column_config.NumberColumn("X (m)", format="%.4f"),
+                "Y (m)": st.column_config.NumberColumn("Y (m)", format="%.4f"),
+                "Z (m)": st.column_config.NumberColumn("Z (m)", format="%.4f"),
+            },
+        )
+        try:
+            ctrl_rows = []
+            for _, row in table.iterrows():
+                stn = str(row["Station"]).strip()
+                is_fixed = bool(row["Fixed"])
+                x, y, z = row["X (m)"], row["Y (m)"], row["Z (m)"]
+                if is_fixed:
+                    if not all(pd.notna(v) and np.isfinite(float(v)) for v in (x, y, z)):
+                        raise ValueError(f"Enter valid numeric X, Y, Z coordinates for fixed station '{stn}'.")
+                    xyz = np.array([float(x), float(y), float(z)], dtype=float)
+                    if not (6e6 < np.linalg.norm(xyz) < 7e6):
+                        raise ValueError(
+                            f"Station '{stn}' XYZ coordinates must be valid Earth-centred metres."
+                        )
+                    fixed[stn] = xyz
+                    lat, lon, h = to_llh(xyz)
+                    ctrl_rows.append(
+                        {"Station": stn, "Fixed": True, "Latitude": lat, "Longitude": lon, "Height": h}
+                    )
+                else:
+                    ctrl_rows.append(
+                        {"Station": stn, "Fixed": False, "Latitude": np.nan, "Longitude": np.nan, "Height": np.nan}
+                    )
+            if not fixed:
+                raise ValueError(f"Each connected component requires at least one fixed station: {', '.join(names)}")
+            controls = pd.DataFrame(ctrl_rows)
+        except Exception as exc:
+            st.info(str(exc))
+
+    sig = digest(source_sig, coord_fmt, table.to_csv(index=False), meta, "direct_import_v3")
     if st.button("Run adjustment", type="primary", key="g3_direct_run", disabled=not fixed):
         try:
             result = adjust_3d_network(df, fixed, conf, include_loops=False)
-            art = adjustment_artifacts({**meta, "Confidence":"95%", "Workflow":"All imported baseline vectors"},
-                                       result, df, controls, "Known controls", None, include_loops=False)
+            art = adjustment_artifacts(
+                {**meta, "Confidence": "95%", "Workflow": "All imported baseline vectors"},
+                result,
+                df,
+                controls,
+                "Known controls",
+                None,
+                include_loops=False,
+            )
             st.session_state["g3_adjusted"] = (sig, result, None, art)
             st.success("Adjustment completed.")
         except Exception as exc:
             st.error(f"Adjustment failed: {exc}")
+
     saved = st.session_state.get("g3_adjusted")
     if saved and saved[0] == sig:
         context["adjustment_shown"] = True
