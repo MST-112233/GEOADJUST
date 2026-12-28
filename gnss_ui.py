@@ -484,8 +484,7 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
             controls = pd.DataFrame(ctrl_rows)
         except Exception as exc:
             st.info(str(exc))
-
- sig = digest(source_sig, coord_fmt, table.to_csv(index=False), meta, "direct_import_v3")
+    sig = digest(source_sig, coord_fmt, table.to_csv(index=False), meta, "direct_import_v3")
     if st.button("Run adjustment", type="primary", key="g3_direct_run", disabled=not fixed):
         try:
             result = adjust_3d_network(df, fixed, conf, include_loops=False)
