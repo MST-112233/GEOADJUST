@@ -485,8 +485,8 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
         except Exception as exc:
             st.info(str(exc))
 
-    sig = digest(source_sig, coord_fmt, table.to_csv(index=False), meta, "direct_import_v3")
-  if st.button("Run adjustment", type="primary", key="g3_direct_run", disabled=not fixed):
+ sig = digest(source_sig, coord_fmt, table.to_csv(index=False), meta, "direct_import_v3")
+    if st.button("Run adjustment", type="primary", key="g3_direct_run", disabled=not fixed):
         try:
             result = adjust_3d_network(df, fixed, conf, include_loops=False)
             art = adjustment_artifacts(
@@ -500,8 +500,7 @@ def imported_baseline_adjustment(df, source_sig, meta, context):
             )
             if not isinstance(art, dict) or "files" not in art:
                 raise RuntimeError(
-                    "gnss_reports.adjustment_artifacts() did not return a dict containing 'files'. "
-                    "Make sure the end of adjustment_artifacts() has: return {\"files\": files, \"errors\": errors}"
+                    "gnss_reports.adjustment_artifacts() did not return a dict containing 'files'."
                 )
             st.session_state["g3_adjusted"] = (sig, result, None, art)
             st.success("Adjustment completed.")
