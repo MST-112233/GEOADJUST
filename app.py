@@ -869,9 +869,14 @@ def render_single_point_downloads(df_res, filename_prefix="Transformation_Result
 
 def save_datum(key, df, filename):
     history = datum_history(st.session_state.get("gdts_results", []))
-    history.append({"operation": key, "output": df.copy(), "filename": filename,
-                    "time": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")})
+    history.append({
+        "operation": key,
+        "output": df.copy(),
+        "filename": filename,
+        "time": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S"),
+    })
     st.session_state["gdts_results"] = history
+    st.session_state["gdts_editor_ver"] = st.session_state.get("gdts_editor_ver", 0) + 1
 
 
 def datum_history(saved):
@@ -2426,14 +2431,17 @@ try:
                     except Exception as e:
                         st.error(f"Processing error: {e}")
 
-        # -----------------------------------------------------
+       # -----------------------------------------------------
         # UNIFIED TRANSFORMATION OUTPUT TABLE (WITH REMOVE ROW)
         # -----------------------------------------------------
         history = datum_history(st.session_state.get("gdts_results", []))
         if history:
             st.markdown("---")
             st.subheader("Saved Transformation Output")
-            st.caption("Each calculation adds rows to this table. Tick any row(s) to remove them, then click **Remove selected row(s)**.")
+            st.caption(
+                "Each calculation adds rows to this table. Tick any row(s) to remove them, "
+                "then click **Remove selected row(s)**."
+            )
 
             combined_rows = []
             row_map = []
@@ -2447,19 +2455,23 @@ try:
             view_df = display_df.copy()
             view_df.insert(0, "Remove", False)
 
+            # Use a versioned key so we never assign to or delete a widget-backed session_state key
+            editor_ver = st.session_state.get("gdts_editor_ver", 0)
             edited_df = st.data_editor(
                 view_df,
-                key="gdts_history_editor",
+                key=f"gdts_history_editor_{editor_ver}",
                 hide_index=True,
                 disabled=list(display_df.columns),
                 use_container_width=True,
-                column_config={"Remove": st.column_config.CheckboxColumn("Remove", default=False)},
+                column_config={
+                    "Remove": st.column_config.CheckboxColumn("Remove", default=False)
+                },
             )
 
             btn_col1, btn_col2 = st.columns(2)
             with btn_col1:
                 if st.button("🗑️ Remove selected row(s)", key="btn_gdts_remove_rows", use_container_width=True):
-                    remove_flags = edited_df["Remove"].to_numpy(bool)
+                    remove_flags = edited_df["Remove"].fillna(False).to_numpy(bool)
                     if remove_flags.any():
                         to_remove = {}
                         for flag, (run_idx, r_idx) in zip(remove_flags, row_map):
@@ -2471,18 +2483,23 @@ try:
                             if not drop_set:
                                 new_history.append(run)
                             else:
-                                kept = run["output"].reset_index(drop=True).drop(index=list(drop_set)).reset_index(drop=True)
+                                kept = (
+                                    run["output"]
+                                    .reset_index(drop=True)
+                                    .drop(index=list(drop_set))
+                                    .reset_index(drop=True)
+                                )
                                 if not kept.empty:
                                     new_run = dict(run)
                                     new_run["output"] = kept
                                     new_history.append(new_run)
                         st.session_state["gdts_results"] = new_history
-                        forget("gdts_history_editor")
+                        st.session_state["gdts_editor_ver"] = editor_ver + 1
                         st.rerun()
             with btn_col2:
                 if st.button("🧹 Clear all records", key="btn_gdts_clear_all", use_container_width=True):
                     st.session_state["gdts_results"] = []
-                    forget("gdts_history_editor")
+                    st.session_state["gdts_editor_ver"] = editor_ver + 1
                     st.rerun()
 
             render_single_point_downloads(
@@ -2491,6 +2508,4 @@ try:
                 key_prefix="all_history",
                 report_subtitle="GEOADJUST Datum Transformation & Map Projection Output",
             )
-finally:
-    checkpoint()
 
