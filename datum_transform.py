@@ -23,9 +23,9 @@ ELLIPSOIDS = {
 
 # 7-Parameter Helmert Transformations (dx, dy, dz in meters, rx, ry, rz in arcsec, s in ppm)
 TRANSFORMATION_PARAMS = {
-    # Peninsular Malaysia
-    "GDM2000 to PMSGN94": {"dx": +1.69445, "dy": -1.93253, "dz": +2.07039, "rx": +0.03518, "ry": -0.02879, "rz": -0.00623, "s": +0.24905},
-    "PMSGN94 to GDM2000": {"dx": -1.694417115200, "dy": +1.932393860410, "dz": -2.070385571775, "rx": -0.035176908325, "ry": +0.028787807052, "rz": +0.006231682039, "s": -0.249028},
+    # Peninsular Malaysia (3-parameter local shift derived from common points on GRS80)
+    "GDM2000 to PMSGN94": {"dx": +1.157660, "dy": -0.405261, "dz": +1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
+    "PMSGN94 to GDM2000": {"dx": -1.157660, "dy": +0.405261, "dz": -1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
     
     # Sabah and Sarawak
     "GDM2000 to EMSGN97": {"dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
@@ -184,7 +184,7 @@ def bursa_wolf_transform(lat_deg: float, lon_deg: float, h: float, module_key: s
     Y_out = params["dy"] + s * (-rz * X + Y + rx * Z)
     Z_out = params["dz"] + s * (ry * X - rx * Y + Z)
 
-    target_ell = "Modified Everest (Peninsular Malaysia)" if "BT68" in module_key or "PMSGN" in module_key else "GRS80"
+    target_ell = "Modified Everest (Peninsular Malaysia)" if "BT68" in module_key else "GRS80"
     lat_out, lon_out, h_out = cartesian_to_geo(X_out, Y_out, Z_out, target_ell)
 
     return lat_out, lon_out, h_out
@@ -333,3 +333,4 @@ def cassini_to_latlon(easting, northing, state):
     lon_deg, lat_deg = transformer.transform(E, N)
     
     return round(float(lat_deg), 8), round(float(lon_deg), 8)
+```[cite: 25]
