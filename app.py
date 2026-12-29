@@ -2481,3 +2481,5 @@ try:
                 key_prefix="all_history",
                 report_subtitle="GEOADJUST Datum Transformation & Map Projection Output",
             )
+finally:
+    checkpoint()
