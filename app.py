@@ -52,12 +52,61 @@ def parse_coordinate_to_deg(val):
     except ValueError:
         raise ValueError(f"Unable to parse coordinate: '{val}'")
 
-def format_deg_to_dms_str(deg):
-    """Formats a decimal degree float into a clean DMS string (DD° MM' SS.SS")."""
+def format_deg_to_dms_6(deg):
+    """Formats decimal degrees to DMS with 6 decimal places on seconds."""
     if pd.isna(deg) or deg is None:
         return ""
-    d, m, s = dt.deg_to_dms(deg)
-    return f"{d}° {m}' {s:.4f}\""
+    sign = "-" if float(deg) < 0 else ""
+    val = abs(float(deg))
+    d = int(val)
+    rem = (val - d) * 60.0
+    m = int(rem)
+    s = (rem - m) * 60.0
+    if s >= 59.9999995:
+        s = 0.0
+        m += 1
+    if m >= 60:
+        m = 0
+        d += 1
+    return f"{sign}{d}° {m:02d}' {s:09.6f}\""
+
+
+def parse_free_float(val_str):
+    """Parses a free-form text input to float without limiting decimal places."""
+    if val_str is None:
+        return None
+    s = str(val_str).strip()
+    if not s:
+        return None
+    return float(s)
+
+
+def render_sample_downloads(title, df_sample, file_base, key_prefix):
+    """Renders side-by-side CSV and Excel sample file download buttons."""
+    st.markdown(f"**{title}**")
+    st.dataframe(df_sample, use_container_width=True, hide_index=True)
+    b1, b2 = st.columns(2)
+    with b1:
+        st.download_button(
+            f"⬇️ {file_base}.csv",
+            data=df_sample.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{file_base}.csv",
+            mime="text/csv",
+            use_container_width=True,
+            key=f"dl_sample_{key_prefix}_csv",
+        )
+    with b2:
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+            df_sample.to_excel(writer, index=False, sheet_name="Sample")
+        st.download_button(
+            f"⬇️ {file_base}.xlsx",
+            data=buf.getvalue(),
+            file_name=f"{file_base}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+            key=f"dl_sample_{key_prefix}_xlsx",
+        )
 
 
 def parse_1d_uploaded_file(uploaded_file, has_header: bool, four_col_format="BS/FS") -> pd.DataFrame:
@@ -1797,9 +1846,10 @@ try:
     with tab4:
         st.header("🧭 Geodetic Datum Transformation & Map Projection")
         clear_controls("datum")
-        st.caption("Enter actual coordinate values. Grey examples are placeholders; calculate buttons activate after required fields are entered.")
+        st.caption("Single-point inputs accept unlimited decimal places. All coordinate outputs are provided in both DMS and Decimal Degrees (DD) to 6 decimal places.")
 
-        mode = saved_choice(st.radio, 
+        mode = saved_choice(
+            st.radio,
             "Select Operation Mode:",
             [
                 "3-Dimensional Transformation",
@@ -1817,7 +1867,7 @@ try:
         # -----------------------------------------------------
         if mode == "3-Dimensional Transformation":
             st.subheader("📐 3D Datum Transformation")
-            
+
             region = saved_choice(st.selectbox, "Select Region / Zone:", ["Peninsular Malaysia"], key="trans_region")
             modules = ["1. GDM2000 to PMSGN94", "2. PMSGN94 to GDM2000"]
 
@@ -1829,76 +1879,85 @@ try:
 
             if proc_type_3d == "Single Point":
                 coord_fmt_3d = saved_choice(st.radio, "Coordinate Input Format:", ["Deg / Min / Sec (DMS)", "Decimal Degrees (DD)"], horizontal=True, key="coord_fmt_3d")
-                
+
                 col_in1, col_in2, col_in3 = st.columns(3)
-                
                 if coord_fmt_3d == "Deg / Min / Sec (DMS)":
                     with col_in1:
                         st.markdown("**Latitude**")
-                        d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="trans_d_lat")
-                        m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="trans_m_lat")
-                        s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="trans_s_lat")
+                        d_lat_s = st.text_input("Deg", value="", placeholder="e.g. 1", key="trans_d_lat_txt")
+                        m_lat_s = st.text_input("Min", value="", placeholder="e.g. 29", key="trans_m_lat_txt")
+                        s_lat_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 29.60066123", key="trans_s_lat_txt")
                     with col_in2:
                         st.markdown("**Longitude**")
-                        d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="trans_d_lon")
-                        m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="trans_m_lon")
-                        s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="trans_s_lon")
+                        d_lon_s = st.text_input("Deg", value="", placeholder="e.g. 103", key="trans_d_lon_txt")
+                        m_lon_s = st.text_input("Min", value="", placeholder="e.g. 38", key="trans_m_lon_txt")
+                        s_lon_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 13.35459123", key="trans_s_lon_txt")
                 else:
                     with col_in1:
-                        lat_dd_in = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="trans_dd_lat")
+                        lat_dd_s = st.text_input("Latitude (DD, unlimited decimals)", value="", placeholder="e.g. 1.5582224058", key="trans_dd_lat_txt")
                     with col_in2:
-                        lon_dd_in = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="trans_dd_lon")
+                        lon_dd_s = st.text_input("Longitude (DD, unlimited decimals)", value="", placeholder="e.g. 103.6370429419", key="trans_dd_lon_txt")
 
                 with col_in3:
-                    h_in = number_example(st.number_input, "Ellipsoidal Height (m)", 10.000, format="%.3f", key="trans_h_in")
+                    h_in_s = st.text_input("Ellipsoidal Height (m, unlimited decimals)", value="", placeholder="e.g. 10.123456", key="trans_h_in_txt")
                     stn_name = st.text_input("Station Name", value="", placeholder="e.g. STN01", key="trans_stn_name")
 
-                if st.button("⚡ Calculate & Add Result", type="primary", use_container_width=True, key="btn_transform", disabled=not complete(stn_name,h_in, *( (d_lat,m_lat,s_lat,d_lon,m_lon,s_lon) if coord_fmt_3d == "Deg / Min / Sec (DMS)" else (lat_dd_in,lon_dd_in) ))):
-                    if coord_fmt_3d == "Deg / Min / Sec (DMS)":
-                        lat_in = dt.dms_to_deg(d_lat, m_lat, s_lat)
-                        lon_in = dt.dms_to_deg(d_lon, m_lon, s_lon)
-                        from_lat_str = f"{d_lat}° {m_lat}' {s_lat:.5f}\""
-                        from_lon_str = f"{d_lon}° {m_lon}' {s_lon:.5f}\""
-                    else:
-                        lat_in = lat_dd_in
-                        lon_in = lon_dd_in
-                        from_lat_str = f"{lat_in:.8f}°"
-                        from_lon_str = f"{lon_in:.8f}°"
+                if st.button("⚡ Calculate & Add Result", type="primary", use_container_width=True, key="btn_transform"):
+                    try:
+                        if not stn_name.strip():
+                            raise ValueError("Station Name is required.")
+                        h_in = parse_free_float(h_in_s)
+                        if h_in is None:
+                            raise ValueError("Ellipsoidal Height is required.")
+                        if coord_fmt_3d == "Deg / Min / Sec (DMS)":
+                            d_lat, m_lat, s_lat = int(parse_free_float(d_lat_s)), int(parse_free_float(m_lat_s)), parse_free_float(s_lat_s)
+                            d_lon, m_lon, s_lon = int(parse_free_float(d_lon_s)), int(parse_free_float(m_lon_s)), parse_free_float(s_lon_s)
+                            lat_in = dt.dms_to_deg(d_lat, m_lat, s_lat)
+                            lon_in = dt.dms_to_deg(d_lon, m_lon, s_lon)
+                        else:
+                            lat_in = parse_free_float(lat_dd_s)
+                            lon_in = parse_free_float(lon_dd_s)
+                            if lat_in is None or lon_in is None:
+                                raise ValueError("Latitude and Longitude are required.")
 
-                    lat_out, lon_out, h_out = dt.bursa_wolf_transform(lat_in, lon_in, h_in, module_key)
-                    
-                    if coord_fmt_3d == "Deg / Min / Sec (DMS)":
-                        out_d_lat, out_m_lat, out_s_lat = dt.deg_to_dms(lat_out)
-                        out_d_lon, out_m_lon, out_s_lon = dt.deg_to_dms(lon_out)
-                        to_lat_str = f"{out_d_lat}° {out_m_lat}' {out_s_lat:.5f}\""
-                        to_lon_str = f"{out_d_lon}° {out_m_lon}' {out_s_lon:.5f}\""
-                    else:
-                        to_lat_str = f"{lat_out:.5f}°"
-                        to_lon_str = f"{lon_out:.5f}°"
+                        lat_out, lon_out, h_out = dt.bursa_wolf_transform(lat_in, lon_in, h_in, module_key)
 
-                    st.success("Transformation Successful!")
-                    st.markdown("### 📊 Transformed Output Results")
-                    
-                    df_res = pd.DataFrame([{
-                        "Station": stn_name,
-                        f"{from_name} Latitude": from_lat_str,
-                        f"{from_name} Longitude": from_lon_str,
-                        f"{from_name} Ell. Height (m)": f"{h_in:.3f}",
-                        f"{to_name} Latitude": to_lat_str,
-                        f"{to_name} Longitude": to_lon_str,
-                        f"{to_name} Ell. Height (m)": f"{h_out:.3f}"
-                    }])
-                    save_datum("3d_single", df_res, f"3D_Single_{from_name}_to_{to_name}")
+                        df_res = pd.DataFrame([{
+                            "Station": stn_name.strip(),
+                            f"{from_name} Lat (DD)": f"{lat_in:.6f}°",
+                            f"{from_name} Lat (DMS)": format_deg_to_dms_6(lat_in),
+                            f"{from_name} Lon (DD)": f"{lon_in:.6f}°",
+                            f"{from_name} Lon (DMS)": format_deg_to_dms_6(lon_in),
+                            f"{from_name} Ell. Height (m)": f"{h_in:.6f}",
+                            f"{to_name} Lat (DD)": f"{lat_out:.6f}°",
+                            f"{to_name} Lat (DMS)": format_deg_to_dms_6(lat_out),
+                            f"{to_name} Lon (DD)": f"{lon_out:.6f}°",
+                            f"{to_name} Lon (DMS)": format_deg_to_dms_6(lon_out),
+                            f"{to_name} Ell. Height (m)": f"{h_out:.6f}",
+                        }])
+                        st.success("Transformation Successful!")
+                        save_datum("3d_single", df_res, f"3D_Single_{from_name}_to_{to_name}")
+                    except (ValueError, TypeError) as exc:
+                        st.error(f"Invalid input: {exc}")
 
             else:
                 st.markdown("---")
                 st.subheader("📁 Batch 3D Transformation")
-                
-                c_b1, c_b2 = st.columns(2)
-                with c_b1:
-                    batch_in_unit = saved_choice(st.radio, "Input Format:", ["Decimal Degrees (DD)", "DMS String"], key="b3d_in_fmt")
-                with c_b2:
-                    batch_out_unit = saved_choice(st.radio, "Output Format:", ["Decimal Degrees (DD)", "DMS String"], key="b3d_out_fmt")
+
+                with st.expander("📖 Sample Upload File Formats (DMS & Decimal Degrees)", expanded=False):
+                    sc1, sc2 = st.columns(2)
+                    with sc1:
+                        sample_3d_dms = pd.DataFrame([
+                            {"Station": "STN01", "Latitude": "1 33 29.600660", "Longitude": "103 38 13.354590", "Height_m": 12.345678},
+                            {"Station": "STN02", "Latitude": "1 33 36.398220", "Longitude": "103 38 08.885780", "Height_m": 15.123456},
+                        ])
+                        render_sample_downloads("Sample 1: DMS Format", sample_3d_dms, "Sample_3D_Trans_DMS", "3d_dms")
+                    with sc2:
+                        sample_3d_dd = pd.DataFrame([
+                            {"Station": "STN01", "Latitude": 1.558222, "Longitude": 103.637043, "Height_m": 12.345678},
+                            {"Station": "STN02", "Latitude": 1.560111, "Longitude": 103.635802, "Height_m": 15.123456},
+                        ])
+                        render_sample_downloads("Sample 2: Decimal Degrees (DD)", sample_3d_dd, "Sample_3D_Trans_DD", "3d_dd")
 
                 batch_file_3d = saved_uploader(st.file_uploader, "Upload Coordinate File (.csv or .xlsx)", type=["csv", "xlsx"], key="b3d_file")
 
@@ -1910,15 +1969,15 @@ try:
                         cols = list(df_b3d.columns)
                         c_lat, c_lon, c_h = st.columns(3)
                         with c_lat:
-                            lat_col = saved_choice(st.selectbox, "Latitude Column:", cols, index=0, key="b3d_lat_col")
+                            lat_col = saved_choice(st.selectbox, "Latitude Column:", cols, index=min(1, len(cols) - 1), key="b3d_lat_col")
                         with c_lon:
-                            lon_col = saved_choice(st.selectbox, "Longitude Column:", cols, index=min(1, len(cols) - 1), key="b3d_lon_col")
+                            lon_col = saved_choice(st.selectbox, "Longitude Column:", cols, index=min(2, len(cols) - 1), key="b3d_lon_col")
                         with c_h:
                             h_col = saved_choice(st.selectbox, "Height Column (Optional):", ["None"] + cols, index=0, key="b3d_h_col")
 
                         if st.button("🚀 Run & Add Batch Transformation", type="primary", use_container_width=True, key="btn_b3d_run"):
                             df_out = df_b3d.copy()
-                            out_lats, out_lons, out_hs = [], [], []
+                            out_lat_dd, out_lat_dms, out_lon_dd, out_lon_dms, out_hs = [], [], [], [], []
 
                             for _, row in df_b3d.iterrows():
                                 lat_deg = parse_coordinate_to_deg(row[lat_col])
@@ -1927,18 +1986,18 @@ try:
 
                                 lat_out, lon_out, h_out = dt.bursa_wolf_transform(lat_deg, lon_deg, h_val, module_key)
 
-                                if "DMS" in batch_out_unit:
-                                    out_lats.append(format_deg_to_dms_str(lat_out))
-                                    out_lons.append(format_deg_to_dms_str(lon_out))
-                                else:
-                                    out_lats.append(round(lat_out, 5))
-                                    out_lons.append(round(lon_out, 5))
-                                out_hs.append(round(h_out, 3))
+                                out_lat_dd.append(f"{lat_out:.6f}°")
+                                out_lat_dms.append(format_deg_to_dms_6(lat_out))
+                                out_lon_dd.append(f"{lon_out:.6f}°")
+                                out_lon_dms.append(format_deg_to_dms_6(lon_out))
+                                out_hs.append(f"{h_out:.6f}")
 
-                            df_out[f"{to_name} Latitude"] = out_lats
-                            df_out[f"{to_name} Longitude"] = out_lons
+                            df_out[f"{to_name} Lat (DD)"] = out_lat_dd
+                            df_out[f"{to_name} Lat (DMS)"] = out_lat_dms
+                            df_out[f"{to_name} Lon (DD)"] = out_lon_dd
+                            df_out[f"{to_name} Lon (DMS)"] = out_lon_dms
                             if h_col != "None":
-                                df_out[f"{to_name} Ell. Height"] = out_hs
+                                df_out[f"{to_name} Ell. Height (m)"] = out_hs
 
                             st.success("Batch Transformation Complete!")
                             save_datum("3d_batch", df_out, "3D_Batch_Results")
@@ -1952,20 +2011,25 @@ try:
         elif mode == "Map Projection":
             st.subheader("🗺️ Map Projection System")
             proj_region = saved_choice(st.selectbox, "Select Region:", ["Peninsular Malaysia"], key="proj_region")
-            proj_modules = ["1. GDM2000 to RSO Geocentric", "2. RSO Geocentric to GDM2000",
-                            "3. GDM2000 to Cassini Geocentric", "4. Cassini Geocentric to GDM2000"]
-            state_options = ["Johor", "Kedah & Perlis", "Kelantan", "N.Sembilan & Melaka", "Pahang", "Perak", "Pulau Pinang", "Selangor & Kuala Lumpur", "Terengganu"]
+            proj_modules = [
+                "1. GDM2000 to RSO Geocentric",
+                "2. RSO Geocentric to GDM2000",
+                "3. GDM2000 to Cassini Geocentric",
+                "4. Cassini Geocentric to GDM2000",
+            ]
+            state_options = [
+                "Johor", "Kedah & Perlis", "Kelantan", "N.Sembilan & Melaka",
+                "Pahang", "Perak", "Pulau Pinang", "Selangor & Kuala Lumpur", "Terengganu",
+            ]
 
             col_p1, col_p2 = st.columns(2)
             with col_p1:
                 sel_p_module = saved_choice(st.selectbox, "Transformation Module:", proj_modules, key="proj_module_sel")
-            
+
             module_title = sel_p_module.split(". ", 1)[1]
             from_name, to_name = [x.strip() for x in module_title.split(" to ")]
-            
-            is_cassini = "Cassini" in module_title
-            is_rso = "RSO" in module_title or "BRSO" in module_title
 
+            is_cassini = "Cassini" in module_title
             with col_p2:
                 if is_cassini:
                     selected_state = saved_choice(st.selectbox, "State Selection:", state_options, key="proj_state_sel")
@@ -1974,6 +2038,7 @@ try:
                     selected_state = None
 
             selected_rso_params = None  # Peninsular Malaysia geocentric RSO
+            is_forward = from_name in ["GDM2000", "BT68"]
 
             proc_type_proj = saved_choice(st.radio, "Processing Type:", ["Single Point", "Batch File Processing"], horizontal=True, key="proc_type_proj")
 
@@ -1981,80 +2046,114 @@ try:
                 st.markdown("---")
                 st.subheader("📍 Single Point Map Projection Transformation")
                 stn_name_proj = st.text_input("Station Name", value="", placeholder="e.g. STN_PROJ_01", key="stn_name_proj")
-                
-                is_forward = from_name in ["GDM2000", "BT68"]
 
                 if is_forward:
                     coord_fmt_p = saved_choice(st.radio, "Latitude/Longitude Format:", ["DMS String", "Decimal Degrees (DD)"], horizontal=True, key="p_coord_fmt")
                     col_i1, col_i2 = st.columns(2)
-                    
+
                     if coord_fmt_p == "DMS String":
                         with col_i1:
                             st.markdown("**Latitude**")
-                            p_d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="p_d_lat")
-                            p_m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="p_m_lat")
-                            p_s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="p_s_lat")
+                            p_d_lat_s = st.text_input("Deg", value="", placeholder="e.g. 1", key="p_d_lat_txt")
+                            p_m_lat_s = st.text_input("Min", value="", placeholder="e.g. 33", key="p_m_lat_txt")
+                            p_s_lat_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 29.6006612", key="p_s_lat_txt")
                         with col_i2:
                             st.markdown("**Longitude**")
-                            p_d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="p_d_lon")
-                            p_m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="p_m_lon")
-                            p_s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="p_s_lon")
+                            p_d_lon_s = st.text_input("Deg", value="", placeholder="e.g. 103", key="p_d_lon_txt")
+                            p_m_lon_s = st.text_input("Min", value="", placeholder="e.g. 38", key="p_m_lon_txt")
+                            p_s_lon_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 13.3545912", key="p_s_lon_txt")
                     else:
                         with col_i1:
-                            p_dd_lat = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="p_dd_lat")
+                            p_dd_lat_s = st.text_input("Latitude (DD, unlimited decimals)", value="", placeholder="e.g. 1.5582224058", key="p_dd_lat_txt")
                         with col_i2:
-                            p_dd_lon = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="p_dd_lon")
+                            p_dd_lon_s = st.text_input("Longitude (DD, unlimited decimals)", value="", placeholder="e.g. 103.6370429419", key="p_dd_lon_txt")
                 else:
                     col_i1, col_i2 = st.columns(2)
                     with col_i1:
-                        in_easting = number_example(st.number_input, "Easting (m)", 800000.000, format="%.3f", key="p_in_east")
+                        in_easting_s = st.text_input("Easting (m, unlimited decimals)", value="", placeholder="e.g. 626723.142123", key="p_in_east_txt")
                     with col_i2:
-                        in_northing = number_example(st.number_input, "Northing (m)", 300000.000, format="%.3f", key="p_in_north")
+                        in_northing_s = st.text_input("Northing (m, unlimited decimals)", value="", placeholder="e.g. 172321.951456", key="p_in_north_txt")
 
-                if st.button("🚀 Calculate & Add Projection", type="primary", use_container_width=True, key="btn_calc_proj", disabled=not complete(stn_name_proj, *(( (p_d_lat,p_m_lat,p_s_lat,p_d_lon,p_m_lon,p_s_lon) if coord_fmt_p == "DMS String" else (p_dd_lat,p_dd_lon) ) if is_forward else (in_easting,in_northing)))):
-                    if is_forward:
-                        lat_val = dt.dms_to_deg(p_d_lat, p_m_lat, p_s_lat) if coord_fmt_p == "DMS String" else p_dd_lat
-                        lon_val = dt.dms_to_deg(p_d_lon, p_m_lon, p_s_lon) if coord_fmt_p == "DMS String" else p_dd_lon
-                        
-                        if is_cassini:
-                            E, N = dt.latlon_to_cassini(lat_val, lon_val, selected_state)
-                        else:
-                            E, N = dt.latlon_to_rso(lat_val, lon_val, custom_params=selected_rso_params)
-                        
-                        if coord_fmt_p == "DMS String":
-                            lat_disp = f"{int(p_d_lat):02d} {int(p_m_lat):02d} {float(p_s_lat):08.5f}"
-                            lon_disp = f"{int(p_d_lon):03d} {int(p_m_lon):02d} {float(p_s_lon):08.5f}"
-                        else:
-                            lat_disp = f"{lat_val:.5f}°"
-                            lon_disp = f"{lon_val:.5f}°"
+                if st.button("🚀 Calculate & Add Projection", type="primary", use_container_width=True, key="btn_calc_proj"):
+                    try:
+                        if not stn_name_proj.strip():
+                            raise ValueError("Station Name is required.")
+                        if is_forward:
+                            if coord_fmt_p == "DMS String":
+                                lat_val = dt.dms_to_deg(int(parse_free_float(p_d_lat_s)), int(parse_free_float(p_m_lat_s)), parse_free_float(p_s_lat_s))
+                                lon_val = dt.dms_to_deg(int(parse_free_float(p_d_lon_s)), int(parse_free_float(p_m_lon_s)), parse_free_float(p_s_lon_s))
+                            else:
+                                lat_val = parse_free_float(p_dd_lat_s)
+                                lon_val = parse_free_float(p_dd_lon_s)
+                                if lat_val is None or lon_val is None:
+                                    raise ValueError("Latitude and Longitude are required.")
 
-                        df_res = pd.DataFrame([{
-                            "Station": stn_name_proj,
-                            f"{from_name} Latitude": lat_disp,
-                            f"{from_name} Longitude": lon_disp,
-                            f"{to_name} Northing (m)": f"{N:.3f}",
-                            f"{to_name} Easting (m)": f"{E:.3f}"
-                        }])
-                    else:
-                        if is_cassini:
-                            lat_val, lon_val = dt.cassini_to_latlon(in_easting, in_northing, selected_state)
-                        else:
-                            lat_val, lon_val = dt.rso_to_latlon(in_easting, in_northing, custom_params=selected_rso_params)
-                        
-                        df_res = pd.DataFrame([{
-                            "Station": stn_name_proj,
-                            f"{from_name} Northing (m)": f"{in_northing:.3f}",
-                            f"{from_name} Easting (m)": f"{in_easting:.3f}",
-                            f"{to_name} Latitude": f"{lat_val:.5f}°",
-                            f"{to_name} Longitude": f"{lon_val:.5f}°"
-                        }])
+                            if is_cassini:
+                                E, N = dt.latlon_to_cassini(lat_val, lon_val, selected_state)
+                            else:
+                                E, N = dt.latlon_to_rso(lat_val, lon_val, custom_params=selected_rso_params)
 
-                    st.success("Projection Transformation Complete!")
-                    save_datum("projection_single", df_res, f"Projection_Single_{from_name}_to_{to_name}")
+                            df_res = pd.DataFrame([{
+                                "Station": stn_name_proj.strip(),
+                                f"{from_name} Lat (DD)": f"{lat_val:.6f}°",
+                                f"{from_name} Lat (DMS)": format_deg_to_dms_6(lat_val),
+                                f"{from_name} Lon (DD)": f"{lon_val:.6f}°",
+                                f"{from_name} Lon (DMS)": format_deg_to_dms_6(lon_val),
+                                f"{to_name} Northing (m)": f"{N:.6f}",
+                                f"{to_name} Easting (m)": f"{E:.6f}",
+                            }])
+                        else:
+                            in_easting = parse_free_float(in_easting_s)
+                            in_northing = parse_free_float(in_northing_s)
+                            if in_easting is None or in_northing is None:
+                                raise ValueError("Easting and Northing are required.")
+
+                            if is_cassini:
+                                lat_val, lon_val = dt.cassini_to_latlon(in_easting, in_northing, selected_state)
+                            else:
+                                lat_val, lon_val = dt.rso_to_latlon(in_easting, in_northing, custom_params=selected_rso_params)
+
+                            df_res = pd.DataFrame([{
+                                "Station": stn_name_proj.strip(),
+                                f"{from_name} Northing (m)": f"{in_northing:.6f}",
+                                f"{from_name} Easting (m)": f"{in_easting:.6f}",
+                                f"{to_name} Lat (DD)": f"{lat_val:.6f}°",
+                                f"{to_name} Lat (DMS)": format_deg_to_dms_6(lat_val),
+                                f"{to_name} Lon (DD)": f"{lon_val:.6f}°",
+                                f"{to_name} Lon (DMS)": format_deg_to_dms_6(lon_val),
+                            }])
+
+                        st.success("Projection Transformation Complete!")
+                        save_datum("projection_single", df_res, f"Projection_Single_{from_name}_to_{to_name}")
+                    except (ValueError, TypeError) as exc:
+                        st.error(f"Invalid input: {exc}")
 
             else:
                 st.markdown("---")
                 st.subheader("📁 Batch Map Projection Transformation")
+
+                with st.expander("📖 Sample Upload File Formats (DMS & Decimal Degrees)", expanded=False):
+                    sc1, sc2 = st.columns(2)
+                    if is_forward:
+                        with sc1:
+                            sample_proj_dms = pd.DataFrame([
+                                {"Station": "base", "Latitude": "1 33 36.398220", "Longitude": "103 38 08.885780"},
+                                {"Station": "G11", "Latitude": "1 33 29.600660", "Longitude": "103 38 13.354590"},
+                            ])
+                            render_sample_downloads("Sample 1: DMS Format", sample_proj_dms, "Sample_Projection_DMS", "proj_dms")
+                        with sc2:
+                            sample_proj_dd = pd.DataFrame([
+                                {"Station": "base", "Latitude": 1.560111, "Longitude": 103.635802},
+                                {"Station": "G11", "Latitude": 1.558222, "Longitude": 103.637043},
+                            ])
+                            render_sample_downloads("Sample 2: Decimal Degrees (DD)", sample_proj_dd, "Sample_Projection_DD", "proj_dd")
+                    else:
+                        sample_proj_en = pd.DataFrame([
+                            {"Station": "base", "Easting_m": 626585.132000, "Northing_m": 172530.780000},
+                            {"Station": "G11", "Easting_m": 626723.142000, "Northing_m": 172321.951000},
+                        ])
+                        render_sample_downloads("Sample: Easting & Northing (m)", sample_proj_en, "Sample_Projection_EN", "proj_en")
+
                 batch_file_proj = saved_uploader(st.file_uploader, "Upload Coordinate File (.csv or .xlsx)", type=["csv", "xlsx"], key="bproj_file")
 
                 if batch_file_proj is not None:
@@ -2065,41 +2164,42 @@ try:
                         cols = list(df_bproj.columns)
                         c_c1, c_c2 = st.columns(2)
                         with c_c1:
-                            c1_col = saved_choice(st.selectbox, "Select Coordinate 1 Column (Lat / Easting):", cols, index=0, key="bproj_c1")
+                            c1_col = saved_choice(st.selectbox, "Select Coordinate 1 Column (Lat / Easting):", cols, index=min(1, len(cols) - 1), key="bproj_c1")
                         with c_c2:
-                            c2_col = saved_choice(st.selectbox, "Select Coordinate 2 Column (Lon / Northing):", cols, index=min(1, len(cols) - 1), key="bproj_c2")
+                            c2_col = saved_choice(st.selectbox, "Select Coordinate 2 Column (Lon / Northing):", cols, index=min(2, len(cols) - 1), key="bproj_c2")
 
                         if st.button("🚀 Run & Add Batch Projection", type="primary", use_container_width=True, key="btn_bproj_run"):
                             df_out = df_bproj.copy()
-                            res_c1, res_c2 = [], []
-
-                            is_forward = from_name in ["GDM2000", "BT68"]
-
-                            for _, row in df_bproj.iterrows():
-                                val1 = parse_coordinate_to_deg(row[c1_col])
-                                val2 = parse_coordinate_to_deg(row[c2_col])
-
-                                if is_forward:
-                                    if is_cassini:
-                                        e, n = dt.latlon_to_cassini(val1, val2, selected_state)
-                                    else:
-                                        e, n = dt.latlon_to_rso(val1, val2, custom_params=selected_rso_params)
-                                    res_c1.append(e)
-                                    res_c2.append(n)
-                                else:
-                                    if is_cassini:
-                                        lat, lon = dt.cassini_to_latlon(val1, val2, selected_state)
-                                    else:
-                                        lat, lon = dt.rso_to_latlon(val1, val2, custom_params=selected_rso_params)
-                                    res_c1.append(lat)
-                                    res_c2.append(lon)
-
                             if is_forward:
-                                df_out[f"{to_name} Northing"] = res_c2
-                                df_out[f"{to_name} Easting"] = res_c1
+                                out_n, out_e = [], []
+                                for _, row in df_bproj.iterrows():
+                                    lat_v = parse_coordinate_to_deg(row[c1_col])
+                                    lon_v = parse_coordinate_to_deg(row[c2_col])
+                                    if is_cassini:
+                                        e, n = dt.latlon_to_cassini(lat_v, lon_v, selected_state)
+                                    else:
+                                        e, n = dt.latlon_to_rso(lat_v, lon_v, custom_params=selected_rso_params)
+                                    out_n.append(f"{n:.6f}")
+                                    out_e.append(f"{e:.6f}")
+                                df_out[f"{to_name} Northing (m)"] = out_n
+                                df_out[f"{to_name} Easting (m)"] = out_e
                             else:
-                                df_out[f"{to_name} Latitude"] = res_c1
-                                df_out[f"{to_name} Longitude"] = res_c2
+                                out_lat_dd, out_lat_dms, out_lon_dd, out_lon_dms = [], [], [], []
+                                for _, row in df_bproj.iterrows():
+                                    e_v = float(row[c1_col])
+                                    n_v = float(row[c2_col])
+                                    if is_cassini:
+                                        lat, lon = dt.cassini_to_latlon(e_v, n_v, selected_state)
+                                    else:
+                                        lat, lon = dt.rso_to_latlon(e_v, n_v, custom_params=selected_rso_params)
+                                    out_lat_dd.append(f"{lat:.6f}°")
+                                    out_lat_dms.append(format_deg_to_dms_6(lat))
+                                    out_lon_dd.append(f"{lon:.6f}°")
+                                    out_lon_dms.append(format_deg_to_dms_6(lon))
+                                df_out[f"{to_name} Lat (DD)"] = out_lat_dd
+                                df_out[f"{to_name} Lat (DMS)"] = out_lat_dms
+                                df_out[f"{to_name} Lon (DD)"] = out_lon_dd
+                                df_out[f"{to_name} Lon (DMS)"] = out_lon_dms
 
                             st.success("Batch Map Projection Processed successfully!")
                             save_datum("projection_batch", df_out, "Batch_Projection_Results")
@@ -2127,78 +2227,126 @@ try:
 
             if proc_type_tools == "Single Point":
                 stn_name_tools = st.text_input("Station Name", value="", placeholder="e.g. STN_TOOL_01", key="stn_name_tools")
-                
+
                 if tool_choice == "Geographical to Cartesian":
                     coord_fmt_tools = saved_choice(st.radio, "Coordinate Input Format:", ["DMS String", "Decimal Degrees (DD)"], horizontal=True, key="tools_coord_fmt")
-                    
+
                     col_g1, col_g2, col_g3 = st.columns(3)
                     if coord_fmt_tools == "DMS String":
                         with col_g1:
                             st.markdown("**Latitude**")
-                            g_d_lat = number_example(st.number_input, "Deg", 1, min_value=-90, max_value=90, key="g_d_lat")
-                            g_m_lat = number_example(st.number_input, "Min", 29, min_value=0, max_value=59, key="g_m_lat")
-                            g_s_lat = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="g_s_lat")
+                            g_d_lat_s = st.text_input("Deg", value="", placeholder="e.g. 1", key="g_d_lat_txt")
+                            g_m_lat_s = st.text_input("Min", value="", placeholder="e.g. 29", key="g_m_lat_txt")
+                            g_s_lat_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 29.6006612", key="g_s_lat_txt")
                         with col_g2:
                             st.markdown("**Longitude**")
-                            g_d_lon = number_example(st.number_input, "Deg", 103, min_value=-180, max_value=180, key="g_d_lon")
-                            g_m_lon = number_example(st.number_input, "Min", 45, min_value=0, max_value=59, key="g_m_lon")
-                            g_s_lon = number_example(st.number_input, "Sec", 0.0, min_value=0.0, max_value=59.9999, format="%.4f", key="g_s_lon")
+                            g_d_lon_s = st.text_input("Deg", value="", placeholder="e.g. 103", key="g_d_lon_txt")
+                            g_m_lon_s = st.text_input("Min", value="", placeholder="e.g. 38", key="g_m_lon_txt")
+                            g_s_lon_s = st.text_input("Sec (unlimited decimals)", value="", placeholder="e.g. 13.3545912", key="g_s_lon_txt")
                     else:
                         with col_g1:
-                            g_dd_lat = number_example(st.number_input, "Latitude (Decimal Degrees)", 1.4833333, format="%.5f", min_value=-90.0, max_value=90.0, key="g_dd_lat")
+                            g_dd_lat_s = st.text_input("Latitude (DD, unlimited decimals)", value="", placeholder="e.g. 1.5582224058", key="g_dd_lat_txt")
                         with col_g2:
-                            g_dd_lon = number_example(st.number_input, "Longitude (Decimal Degrees)", 103.7500000, format="%.5f", min_value=-180.0, max_value=180.0, key="g_dd_lon")
+                            g_dd_lon_s = st.text_input("Longitude (DD, unlimited decimals)", value="", placeholder="e.g. 103.6370429419", key="g_dd_lon_txt")
 
                     with col_g3:
-                        g_h = number_example(st.number_input, "Ellipsoidal Height (m)", 10.0, format="%.3f", key="g_h")
+                        g_h_s = st.text_input("Ellipsoidal Height (m, unlimited decimals)", value="", placeholder="e.g. 10.123456", key="g_h_txt")
 
-                    if st.button("⚙️ Compute & Add Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart", disabled=not complete(stn_name_tools,g_h,*((g_d_lat,g_m_lat,g_s_lat,g_d_lon,g_m_lon,g_s_lon) if coord_fmt_tools == "DMS String" else (g_dd_lat,g_dd_lon)))):
-                        lat_val = dt.dms_to_deg(g_d_lat, g_m_lat, g_s_lat) if coord_fmt_tools == "DMS String" else g_dd_lat
-                        lon_val = dt.dms_to_deg(g_d_lon, g_m_lon, g_s_lon) if coord_fmt_tools == "DMS String" else g_dd_lon
-                        
-                        X, Y, Z = dt.geo_to_cartesian(lat_val, lon_val, g_h, ellipsoid_name)
+                    if st.button("⚙️ Compute & Add Cartesian (X, Y, Z)", type="primary", use_container_width=True, key="btn_geo_cart"):
+                        try:
+                            if not stn_name_tools.strip():
+                                raise ValueError("Station Name is required.")
+                            g_h = parse_free_float(g_h_s)
+                            if g_h is None:
+                                raise ValueError("Ellipsoidal Height is required.")
+                            if coord_fmt_tools == "DMS String":
+                                lat_val = dt.dms_to_deg(int(parse_free_float(g_d_lat_s)), int(parse_free_float(g_m_lat_s)), parse_free_float(g_s_lat_s))
+                                lon_val = dt.dms_to_deg(int(parse_free_float(g_d_lon_s)), int(parse_free_float(g_m_lon_s)), parse_free_float(g_s_lon_s))
+                            else:
+                                lat_val = parse_free_float(g_dd_lat_s)
+                                lon_val = parse_free_float(g_dd_lon_s)
+                                if lat_val is None or lon_val is None:
+                                    raise ValueError("Latitude and Longitude are required.")
 
-                        st.success("Conversion Computed Successfully!")
-                        
-                        df_res = pd.DataFrame([{
-                            "Station": stn_name_tools,
-                            "Geographical Latitude": f"{lat_val:.5f}°",
-                            "Geographical Longitude": f"{lon_val:.5f}°",
-                            "Geographical Ell. Height (m)": f"{g_h:.3f}",
-                            "Cartesian X (m)": f"{X:.4f}",
-                            "Cartesian Y (m)": f"{Y:.4f}",
-                            "Cartesian Z (m)": f"{Z:.4f}"
-                        }])
-                        save_datum("geo_single", df_res, "Conversion_Geo_to_Cartesian")
+                            X, Y, Z = dt.geo_to_cartesian(lat_val, lon_val, g_h, ellipsoid_name)
+
+                            df_res = pd.DataFrame([{
+                                "Station": stn_name_tools.strip(),
+                                "Lat (DD)": f"{lat_val:.6f}°",
+                                "Lat (DMS)": format_deg_to_dms_6(lat_val),
+                                "Lon (DD)": f"{lon_val:.6f}°",
+                                "Lon (DMS)": format_deg_to_dms_6(lon_val),
+                                "Ell. Height (m)": f"{g_h:.6f}",
+                                "Cartesian X (m)": f"{X:.6f}",
+                                "Cartesian Y (m)": f"{Y:.6f}",
+                                "Cartesian Z (m)": f"{Z:.6f}",
+                            }])
+                            st.success("Conversion Computed Successfully!")
+                            save_datum("geo_single", df_res, "Conversion_Geo_to_Cartesian")
+                        except (ValueError, TypeError) as exc:
+                            st.error(f"Invalid input: {exc}")
 
                 else:
                     col_c1, col_c2, col_c3 = st.columns(3)
                     with col_c1:
-                        in_X = number_example(st.number_input, "X (meters)", -1468840.4040, format="%.4f", key="in_x")
+                        in_X_s = st.text_input("X (m, unlimited decimals)", value="", placeholder="e.g. -1468840.404123", key="in_x_txt")
                     with col_c2:
-                        in_Y = number_example(st.number_input, "Y (meters)", 6203485.7950, format="%.4f", key="in_y")
+                        in_Y_s = st.text_input("Y (m, unlimited decimals)", value="", placeholder="e.g. 6203485.795456", key="in_y_txt")
                     with col_c3:
-                        in_Z = number_example(st.number_input, "Z (meters)", 200173.7140, format="%.4f", key="in_z")
+                        in_Z_s = st.text_input("Z (m, unlimited decimals)", value="", placeholder="e.g. 200173.714789", key="in_z_txt")
 
-                    if st.button("⚙️ Compute & Add Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo", disabled=not complete(stn_name_tools,in_X,in_Y,in_Z)):
-                        lat_deg, lon_deg, height = dt.cartesian_to_geo(in_X, in_Y, in_Z, ellipsoid_name)
+                    if st.button("⚙️ Compute & Add Geographical (Lat, Lon, H)", type="primary", use_container_width=True, key="btn_cart_geo"):
+                        try:
+                            if not stn_name_tools.strip():
+                                raise ValueError("Station Name is required.")
+                            in_X, in_Y, in_Z = parse_free_float(in_X_s), parse_free_float(in_Y_s), parse_free_float(in_Z_s)
+                            if any(v is None for v in (in_X, in_Y, in_Z)):
+                                raise ValueError("X, Y, and Z are required.")
 
-                        st.success("Conversion Computed Successfully!")
-                        
-                        df_res = pd.DataFrame([{
-                            "Station": stn_name_tools,
-                            "Cartesian X (m)": f"{in_X:.4f}",
-                            "Cartesian Y (m)": f"{in_Y:.4f}",
-                            "Cartesian Z (m)": f"{in_Z:.4f}",
-                            "Geographical Latitude": f"{lat_deg:.5f}°",
-                            "Geographical Longitude": f"{lon_deg:.5f}°",
-                            "Geographical Ell. Height (m)": f"{height:.4f}"
-                        }])
-                        save_datum("geo_single", df_res, "Conversion_Cartesian_to_Geo")
+                            lat_deg, lon_deg, height = dt.cartesian_to_geo(in_X, in_Y, in_Z, ellipsoid_name)
+
+                            df_res = pd.DataFrame([{
+                                "Station": stn_name_tools.strip(),
+                                "Cartesian X (m)": f"{in_X:.6f}",
+                                "Cartesian Y (m)": f"{in_Y:.6f}",
+                                "Cartesian Z (m)": f"{in_Z:.6f}",
+                                "Lat (DD)": f"{lat_deg:.6f}°",
+                                "Lat (DMS)": format_deg_to_dms_6(lat_deg),
+                                "Lon (DD)": f"{lon_deg:.6f}°",
+                                "Lon (DMS)": format_deg_to_dms_6(lon_deg),
+                                "Ell. Height (m)": f"{height:.6f}",
+                            }])
+                            st.success("Conversion Computed Successfully!")
+                            save_datum("geo_single", df_res, "Conversion_Cartesian_to_Geo")
+                        except (ValueError, TypeError) as exc:
+                            st.error(f"Invalid input: {exc}")
 
             else:
                 st.markdown("---")
                 st.subheader("📁 Batch Geodetic Tools Conversion")
+
+                with st.expander("📖 Sample Upload File Formats (DMS, DD & Cartesian)", expanded=False):
+                    if tool_choice == "Geographical to Cartesian":
+                        sc1, sc2 = st.columns(2)
+                        with sc1:
+                            sample_geo_dms = pd.DataFrame([
+                                {"Station": "STN01", "Latitude": "1 33 29.600660", "Longitude": "103 38 13.354590", "Height_m": 12.345678},
+                                {"Station": "STN02", "Latitude": "1 33 36.398220", "Longitude": "103 38 08.885780", "Height_m": 15.123456},
+                            ])
+                            render_sample_downloads("Sample 1: DMS Format", sample_geo_dms, "Sample_GeoToCart_DMS", "g2c_dms")
+                        with sc2:
+                            sample_geo_dd = pd.DataFrame([
+                                {"Station": "STN01", "Latitude": 1.558222, "Longitude": 103.637043, "Height_m": 12.345678},
+                                {"Station": "STN02", "Latitude": 1.560111, "Longitude": 103.635802, "Height_m": 15.123456},
+                            ])
+                            render_sample_downloads("Sample 2: Decimal Degrees (DD)", sample_geo_dd, "Sample_GeoToCart_DD", "g2c_dd")
+                    else:
+                        sample_cart = pd.DataFrame([
+                            {"Station": "STN01", "X_m": -1468840.404000, "Y_m": 6203485.795000, "Z_m": 200173.714000},
+                            {"Station": "STN02", "X_m": -1468901.123000, "Y_m": 6203410.456000, "Z_m": 200250.789000},
+                        ])
+                        render_sample_downloads("Sample: Cartesian X, Y, Z (m)", sample_cart, "Sample_CartToGeo_XYZ", "c2g_xyz")
+
                 batch_file_tools = saved_uploader(st.file_uploader, "Upload Batch File (.csv or .xlsx)", type=["csv", "xlsx"], key="btools_file")
 
                 if batch_file_tools is not None:
@@ -2212,11 +2360,11 @@ try:
                         if tool_choice == "Geographical to Cartesian":
                             c_lat, c_lon, c_h = st.columns(3)
                             with c_lat:
-                                lat_c = saved_choice(st.selectbox, "Latitude Column:", cols, index=0, key="btool_lat")
+                                lat_c = saved_choice(st.selectbox, "Latitude Column:", cols, index=min(1, len(cols) - 1), key="btool_lat")
                             with c_lon:
-                                lon_c = saved_choice(st.selectbox, "Longitude Column:", cols, index=min(1, len(cols)-1), key="btool_lon")
+                                lon_c = saved_choice(st.selectbox, "Longitude Column:", cols, index=min(2, len(cols) - 1), key="btool_lon")
                             with c_h:
-                                h_c = saved_choice(st.selectbox, "Height Column:", cols, index=min(2, len(cols)-1), key="btool_h")
+                                h_c = saved_choice(st.selectbox, "Height Column:", cols, index=min(3, len(cols) - 1), key="btool_h")
 
                             if st.button("🚀 Process Batch Geo -> Cartesian", type="primary", use_container_width=True, key="btn_btool_geo_run"):
                                 X_list, Y_list, Z_list = [], [], []
@@ -2225,9 +2373,9 @@ try:
                                     lon_deg = parse_coordinate_to_deg(row[lon_c])
                                     h_val = float(row[h_c]) if pd.notna(row[h_c]) else 0.0
                                     X, Y, Z = dt.geo_to_cartesian(lat_deg, lon_deg, h_val, ellipsoid_name)
-                                    X_list.append(round(X, 4))
-                                    Y_list.append(round(Y, 4))
-                                    Z_list.append(round(Z, 4))
+                                    X_list.append(f"{X:.6f}")
+                                    Y_list.append(f"{Y:.6f}")
+                                    Z_list.append(f"{Z:.6f}")
 
                                 df_out["Cartesian X (m)"] = X_list
                                 df_out["Cartesian Y (m)"] = Y_list
@@ -2239,34 +2387,34 @@ try:
                         else:
                             c_x, c_y, c_z = st.columns(3)
                             with c_x:
-                                x_c = saved_choice(st.selectbox, "X Column:", cols, index=0, key="btool_x")
+                                x_c = saved_choice(st.selectbox, "X Column:", cols, index=min(1, len(cols) - 1), key="btool_x")
                             with c_y:
-                                y_c = saved_choice(st.selectbox, "Y Column:", cols, index=min(1, len(cols)-1), key="btool_y")
+                                y_c = saved_choice(st.selectbox, "Y Column:", cols, index=min(2, len(cols) - 1), key="btool_y")
                             with c_z:
-                                z_c = saved_choice(st.selectbox, "Z Column:", cols, index=min(2, len(cols)-1), key="btool_z")
+                                z_c = saved_choice(st.selectbox, "Z Column:", cols, index=min(3, len(cols) - 1), key="btool_z")
 
                             if st.button("🚀 Process Batch Cartesian -> Geo", type="primary", use_container_width=True, key="btn_btool_cart_run"):
-                                lat_list, lon_list, h_list = [], [], []
+                                lat_dd_l, lat_dms_l, lon_dd_l, lon_dms_l, h_list = [], [], [], [], []
                                 for _, row in df_btools.iterrows():
-                                    x_val = float(row[x_c])
-                                    y_val = float(row[y_c])
-                                    z_val = float(row[z_c])
+                                    x_val, y_val, z_val = float(row[x_c]), float(row[y_c]), float(row[z_c])
                                     lat_deg, lon_deg, h_val = dt.cartesian_to_geo(x_val, y_val, z_val, ellipsoid_name)
-                                    lat_list.append(round(lat_deg, 8))
-                                    lon_list.append(round(lon_deg, 8))
-                                    h_list.append(round(h_val, 4))
+                                    lat_dd_l.append(f"{lat_deg:.6f}°")
+                                    lat_dms_l.append(format_deg_to_dms_6(lat_deg))
+                                    lon_dd_l.append(f"{lon_deg:.6f}°")
+                                    lon_dms_l.append(format_deg_to_dms_6(lon_deg))
+                                    h_list.append(f"{h_val:.6f}")
 
-                                df_out["Geographical Latitude"] = lat_list
-                                df_out["Geographical Longitude"] = lon_list
-                                df_out["Geographical Ell. Height (m)"] = h_list
+                                df_out["Lat (DD)"] = lat_dd_l
+                                df_out["Lat (DMS)"] = lat_dms_l
+                                df_out["Lon (DD)"] = lon_dd_l
+                                df_out["Lon (DMS)"] = lon_dms_l
+                                df_out["Ell. Height (m)"] = h_list
 
                                 st.success("Batch Conversion Complete!")
                                 save_datum("geo_batch", df_out, "Batch_Tools_Results")
 
-
                     except Exception as e:
                         st.error(f"Processing error: {e}")
-
 
         # -----------------------------------------------------
         # UNIFIED TRANSFORMATION OUTPUT TABLE (WITH REMOVE ROW)
@@ -2278,7 +2426,7 @@ try:
             st.caption("Each calculation adds rows to this table. Tick any row(s) to remove them, then click **Remove selected row(s)**.")
 
             combined_rows = []
-            row_map = []  # (run_index, row_index_within_run)
+            row_map = []
             for run_idx, run in enumerate(history):
                 out_df = run["output"].copy().reset_index(drop=True)
                 for r_idx in range(len(out_df)):
@@ -2333,5 +2481,3 @@ try:
                 key_prefix="all_history",
                 report_subtitle="GEOADJUST Datum Transformation & Map Projection Output",
             )
-finally:
-    checkpoint()
