@@ -52,8 +52,8 @@ def parse_coordinate_to_deg(val):
     except ValueError:
         raise ValueError(f"Unable to parse coordinate: '{val}'")
 
-def format_deg_to_dms_6(deg):
-    """Formats decimal degrees to DMS with 6 decimal places on seconds."""
+def format_deg_to_dms_7(deg):
+    """Formats decimal degrees to DMS with °, ', \" symbols and 7 decimal places on seconds."""
     if pd.isna(deg) or deg is None:
         return ""
     sign = "-" if float(deg) < 0 else ""
@@ -62,14 +62,13 @@ def format_deg_to_dms_6(deg):
     rem = (val - d) * 60.0
     m = int(rem)
     s = (rem - m) * 60.0
-    if s >= 59.9999995:
+    if s >= 59.99999995:
         s = 0.0
         m += 1
     if m >= 60:
         m = 0
         d += 1
-    return f"{sign}{d}° {m:02d}' {s:09.6f}\""
-
+    return f"{sign}{d}° {m:02d}' {s:010.7f}\""
 
 def parse_free_float(val_str):
     """Parses a free-form text input to float without limiting decimal places."""
