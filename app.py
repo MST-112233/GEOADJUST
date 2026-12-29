@@ -734,32 +734,88 @@ def build_wakelock_html():
     """
 
 
-def render_single_point_downloads(df_res, filename_prefix="Single_Point_Result", key_prefix="single"):
-    """Helper function to render Excel and CSV download buttons for Single Point results."""
-    excel_buf = io.BytesIO()
-    with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-        df_res.to_excel(writer, sheet_name="Result", index=False)
-        
+def build_transformation_pdf(df_res, title="GEOADJUST — Transformation Report", subtitle=""):
+    """Generate a clean GDTS-style PDF report for Datum Transformation / Map Projection results."""
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib import colors
+
+    buf = io.BytesIO()
+    page_size = landscape(letter) if len(df_res.columns) > 6 else letter
+    doc = SimpleDocTemplate(
+        buf, pagesize=page_size,
+        rightMargin=32, leftMargin=32, topMargin=32, bottomMargin=36,
+        title=title,
+    )
+    styles = getSampleStyleSheet()
+    t_title = ParagraphStyle("T_Proj", parent=styles["Heading1"], fontSize=16, textColor=colors.HexColor("#1E88E5"), alignment=1, spaceAfter=4)
+    t_sub = ParagraphStyle("S_Proj", parent=styles["Normal"], fontSize=9.5, textColor=colors.HexColor("#444444"), alignment=1, spaceAfter=12)
+    cell_style = ParagraphStyle("C_Proj", parent=styles["Normal"], fontSize=8, alignment=1, leading=10)
+    hdr_style = ParagraphStyle("H_Proj", parent=cell_style, textColor=colors.whitesmoke, fontName="Helvetica-Bold")
+
+    story = [Paragraph(html_escape(str(title)), t_title)]
+    if subtitle:
+        story.append(Paragraph(html_escape(str(subtitle)), t_sub))
+    story.append(Spacer(1, 6))
+
+    cols = list(df_res.columns)
+    data = [[Paragraph(html_escape(str(c)), hdr_style) for c in cols]]
+    for row in df_res.itertuples(index=False, name=None):
+        data.append([Paragraph(html_escape("" if pd.isna(v) else str(v)), cell_style) for v in row])
+
+    col_w = [doc.width / max(len(cols), 1)] * max(len(cols), 1)
+    tbl = Table(data, colWidths=col_w, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E88E5")),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#DCDCDC")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F9F9F9")]),
+    ]))
+    story.append(tbl)
+
+    def _footer(canvas, document):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#777777"))
+        canvas.drawString(32, 18, "GEOADJUST Geodetic Network Adjustment Toolkit")
+        canvas.drawRightString(page_size[0] - 32, 18, f"Page {document.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
+    return buf.getvalue()
+
+
+def render_single_point_downloads(df_res, filename_prefix="Transformation_Result", key_prefix="single", report_subtitle=""):
+    """Render CSV and PDF download buttons for Datum Transformation / Map Projection results."""
     st.markdown("---")
     st.subheader("📥 Download Output Result")
     d_col1, d_col2 = st.columns(2)
     with d_col1:
         st.download_button(
             label="📄 Download CSV",
-            data=df_res.to_csv(index=False).encode("utf-8"),
+            data=df_res.to_csv(index=False).encode("utf-8-sig"),
             file_name=f"{filename_prefix}.csv",
-            key="datum_download_csv_"+key_prefix,
+            key="datum_download_csv_" + key_prefix,
             mime="text/csv",
-            use_container_width=True
+            use_container_width=True,
         )
     with d_col2:
+        pdf_bytes = build_transformation_pdf(
+            df_res,
+            title="GEOADJUST — Transformation Report",
+            subtitle=report_subtitle or filename_prefix.replace("_", " "),
+        )
         st.download_button(
-            label="📊 Download Excel (.xlsx)",
-            data=excel_buf.getvalue(),
-            file_name=f"{filename_prefix}.xlsx",
-            key="datum_download_xlsx_"+key_prefix,
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
+            label="📑 Download PDF",
+            data=pdf_bytes,
+            file_name=f"{filename_prefix}.pdf",
+            key="datum_download_pdf_" + key_prefix,
+            mime="application/pdf",
+            use_container_width=True,
         )
 
 
@@ -768,6 +824,7 @@ def save_datum(key, df, filename):
     history.append({"operation": key, "output": df.copy(), "filename": filename,
                     "time": datetime.now(TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")})
     st.session_state["gdts_results"] = history
+
 
 def datum_history(saved):
     # Migrate the previous version's one-result-per-operation mapping.
@@ -1964,12 +2021,19 @@ try:
                         else:
                             E, N = dt.latlon_to_rso(lat_val, lon_val, custom_params=selected_rso_params)
                         
+                        if coord_fmt_p == "DMS String":
+                            lat_disp = f"{int(p_d_lat):02d} {int(p_m_lat):02d} {float(p_s_lat):08.5f}"
+                            lon_disp = f"{int(p_d_lon):03d} {int(p_m_lon):02d} {float(p_s_lon):08.5f}"
+                        else:
+                            lat_disp = f"{lat_val:.5f}°"
+                            lon_disp = f"{lon_val:.5f}°"
+
                         df_res = pd.DataFrame([{
                             "Station": stn_name_proj,
-                            f"{from_name} Latitude": f"{lat_val:.5f}°",
-                            f"{from_name} Longitude": f"{lon_val:.5f}°",
-                            f"{to_name} Easting (m)": f"{E:.3f}",
-                            f"{to_name} Northing (m)": f"{N:.3f}"
+                            f"{from_name} Latitude": lat_disp,
+                            f"{from_name} Longitude": lon_disp,
+                            f"{to_name} Northing (m)": f"{N:.3f}",
+                            f"{to_name} Easting (m)": f"{E:.3f}"
                         }])
                     else:
                         if is_cassini:
@@ -1979,8 +2043,8 @@ try:
                         
                         df_res = pd.DataFrame([{
                             "Station": stn_name_proj,
-                            f"{from_name} Easting (m)": f"{in_easting:.3f}",
                             f"{from_name} Northing (m)": f"{in_northing:.3f}",
+                            f"{from_name} Easting (m)": f"{in_easting:.3f}",
                             f"{to_name} Latitude": f"{lat_val:.5f}°",
                             f"{to_name} Longitude": f"{lon_val:.5f}°"
                         }])
@@ -2031,8 +2095,8 @@ try:
                                     res_c2.append(lon)
 
                             if is_forward:
-                                df_out[f"{to_name} Easting"] = res_c1
                                 df_out[f"{to_name} Northing"] = res_c2
+                                df_out[f"{to_name} Easting"] = res_c1
                             else:
                                 df_out[f"{to_name} Latitude"] = res_c1
                                 df_out[f"{to_name} Longitude"] = res_c2
@@ -2204,27 +2268,70 @@ try:
                         st.error(f"Processing error: {e}")
 
 
+        # -----------------------------------------------------
+        # UNIFIED TRANSFORMATION OUTPUT TABLE (WITH REMOVE ROW)
+        # -----------------------------------------------------
         history = datum_history(st.session_state.get("gdts_results", []))
         if history:
-            st.subheader("Saved transformation history")
-            st.caption("Each calculation adds a new record. Earlier outputs remain until Clear output or Clear records.")
-            summary = pd.DataFrame([{"Run": i, "Operation": run["filename"].replace("_", " "),
-                                     "Recorded (MYT)": run["time"], "Points": len(run["output"])}
-                                    for i, run in enumerate(history, 1)])
-            st.dataframe(summary, hide_index=True, use_container_width=True)
-            tables = []
-            for i, run in enumerate(history, 1):
-                output = run["output"].copy()
-                output.insert(0, "GEOADJUST Run", i, allow_duplicates=True)
-                output.insert(1, "GEOADJUST Operation", run["filename"], allow_duplicates=True)
-                output.insert(2, "GEOADJUST Recorded", run["time"], allow_duplicates=True)
-                # Avoid name conflicts if an uploaded file already used these headers.
-                output.columns = [f"{col} ({j})" if col in output.columns[:j] else col for j,col in enumerate(output.columns)]
-                tables.append(output)
-                with st.expander(f"Run {i}: {run['filename'].replace('_', ' ')} ({len(run['output'])} points)"):
-                    st.dataframe(run["output"], use_container_width=True, hide_index=True)
-                    render_single_point_downloads(run["output"], filename_prefix=f"{run['filename']}_Run_{i}", key_prefix=str(i))
-            render_single_point_downloads(pd.concat(tables, ignore_index=True, sort=False),
-                                          filename_prefix="All_Transformation_Results", key_prefix="all_history")
+            st.markdown("---")
+            st.subheader("Saved Transformation Output")
+            st.caption("Each calculation adds rows to this table. Tick any row(s) to remove them, then click **Remove selected row(s)**.")
+
+            combined_rows = []
+            row_map = []  # (run_index, row_index_within_run)
+            for run_idx, run in enumerate(history):
+                out_df = run["output"].copy().reset_index(drop=True)
+                for r_idx in range(len(out_df)):
+                    combined_rows.append(out_df.iloc[r_idx].to_dict())
+                    row_map.append((run_idx, r_idx))
+
+            display_df = pd.DataFrame(combined_rows)
+            view_df = display_df.copy()
+            view_df.insert(0, "Remove", False)
+
+            edited_df = st.data_editor(
+                view_df,
+                key="gdts_history_editor",
+                hide_index=True,
+                disabled=list(display_df.columns),
+                use_container_width=True,
+                column_config={"Remove": st.column_config.CheckboxColumn("Remove", default=False)},
+            )
+
+            btn_col1, btn_col2 = st.columns(2)
+            with btn_col1:
+                if st.button("🗑️ Remove selected row(s)", key="btn_gdts_remove_rows", use_container_width=True):
+                    remove_flags = edited_df["Remove"].to_numpy(bool)
+                    if remove_flags.any():
+                        to_remove = {}
+                        for flag, (run_idx, r_idx) in zip(remove_flags, row_map):
+                            if flag:
+                                to_remove.setdefault(run_idx, set()).add(r_idx)
+                        new_history = []
+                        for run_idx, run in enumerate(history):
+                            drop_set = to_remove.get(run_idx, set())
+                            if not drop_set:
+                                new_history.append(run)
+                            else:
+                                kept = run["output"].reset_index(drop=True).drop(index=list(drop_set)).reset_index(drop=True)
+                                if not kept.empty:
+                                    new_run = dict(run)
+                                    new_run["output"] = kept
+                                    new_history.append(new_run)
+                        st.session_state["gdts_results"] = new_history
+                        forget("gdts_history_editor")
+                        st.rerun()
+            with btn_col2:
+                if st.button("🧹 Clear all records", key="btn_gdts_clear_all", use_container_width=True):
+                    st.session_state["gdts_results"] = []
+                    forget("gdts_history_editor")
+                    st.rerun()
+
+            render_single_point_downloads(
+                display_df,
+                filename_prefix="All_Transformation_Results",
+                key_prefix="all_history",
+                report_subtitle="GEOADJUST Datum Transformation & Map Projection Output",
+            )
 finally:
     checkpoint()
