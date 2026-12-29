@@ -2493,5 +2493,4 @@ try:
             )
 finally:
     checkpoint()
-finally:
-    checkpoint()
+
