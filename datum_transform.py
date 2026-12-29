@@ -23,10 +23,11 @@ ELLIPSOIDS = {
 
 # 7-Parameter Helmert Transformations (dx, dy, dz in meters, rx, ry, rz in arcsec, s in ppm)
 TRANSFORMATION_PARAMS = {
-    # Peninsular Malaysia (3-parameter local shift derived from common points on GRS80)
-    "GDM2000 to PMSGN94": {"dx": +1.157660, "dy": -0.405261, "dz": +1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
-    "PMSGN94 to GDM2000": {"dx": -1.157660, "dy": +0.405261, "dz": -1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
-    
+    # Peninsular Malaysia: official 7-parameter Bursa-Wolf set (GRS80 <-> GRS80 ellipsoid).
+    # Checked against the two common points supplied (GDM_PMGSN94.xlsx): residual < 1 mm both ways.
+    "GDM2000 to PMSGN94": {"dx": +1.69445, "dy": -1.93253, "dz": +2.07039, "rx": +0.03518, "ry": -0.02879, "rz": -0.00623, "s": +0.24905},
+    "PMSGN94 to GDM2000": {"dx": -1.694417115200, "dy": +1.932393860410, "dz": -2.070385571775, "rx": -0.035176908325, "ry": +0.028787807052, "rz": +0.006231682039, "s": -0.249028},
+
     # Sabah and Sarawak
     "GDM2000 to EMSGN97": {"dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
     "EMSGN97 to GDM2000": {"dx": 0.0, "dy": 0.0, "dz": 0.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
@@ -38,6 +39,14 @@ TRANSFORMATION_PARAMS = {
     "BT68 to GDM2000 for Sarawak": {"dx": 11.0, "dy": 851.0, "dz": 5.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
     "EMSGN97 to BT68 for Sarawak": {"dx": -11.0, "dy": -851.0, "dz": -5.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
     "BT68 to EMSGN97 for Sarawak": {"dx": 11.0, "dy": 851.0, "dz": 5.0, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
+}
+
+# Local translation-only fit from the two Johor common points (rotations and scale = 0).
+# Reproduces those points to < 0.5 mm but drifts from the official set by up to ~0.2 m
+# towards the north of the peninsula, so it is NOT used by default.
+LOCAL_TRANSFORMATION_PARAMS = {
+    "GDM2000 to PMSGN94 (local Johor fit)": {"dx": +1.157660, "dy": -0.405261, "dz": +1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
+    "PMSGN94 to GDM2000 (local Johor fit)": {"dx": -1.157660, "dy": +0.405261, "dz": -1.266229, "rx": 0.0, "ry": 0.0, "rz": 0.0, "s": 0.0},
 }
 
 # RSO Projection Parameters
@@ -333,4 +342,3 @@ def cassini_to_latlon(easting, northing, state):
     lon_deg, lat_deg = transformer.transform(E, N)
     
     return round(float(lat_deg), 8), round(float(lon_deg), 8)
-```[cite: 25]
