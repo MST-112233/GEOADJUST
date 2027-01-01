@@ -718,28 +718,55 @@ def build_base_map_html(center, zoom, room_id):
                   geoMap.removeLayer(window.geoadjustMarkers[id]);
                   delete window.geoadjustMarkers[id];
                   if (window.geoadjustPaths[id]) {{
-                      geoMap.removeLayer(window.geoadjustPaths[u.id]);
+                      geoMap.removeLayer(window.geoadjustPaths[id]);
                       delete window.geoadjustPaths[id];
                   }}
               }}
           }});
       }};
 
+      window.applyMapAction = function(action) {{
+          if (!action) return;
+          if (action.type === 'zoom_all') {{
+              var ids = Object.keys(window.geoadjustMarkers);
+              if (ids.length === 1) {{
+                  geoMap.setView(window.geoadjustMarkers[ids[0]].getLatLng(), 18, {{animate: true}});
+              }} else if (ids.length > 1) {{
+                  var bounds = L.latLngBounds();
+                  ids.forEach(function(id) {{
+                      bounds.extend(window.geoadjustMarkers[id].getLatLng());
+                  }});
+                  geoMap.fitBounds(bounds, {{padding: [40, 40], maxZoom: 18}});
+              }}
+          }} else if (action.type === 'zoom_user' && action.user_id) {{
+              var target = window.geoadjustMarkers[action.user_id];
+              if (target) {{
+                  geoMap.setView(target.getLatLng(), action.zoom || 18, {{animate: true}});
+                  target.openPopup();
+              }}
+          }}
+      }};
+
       window.addEventListener('message', function(event) {{
           if (event.data && event.data.type === 'geoadjust_update' && event.data.room === "{room_id}") {{
               window.updateMarkers(event.data.users);
+              if (event.data.action) {{
+                  window.applyMapAction(event.data.action);
+              }}
           }}
       }});
     </script>
     """
 
 
-def build_updater_html(room_id, users_payload):
+def build_updater_html(room_id, users_payload, map_action=None):
     payload_json = json.dumps(users_payload)
+    action_json = json.dumps(map_action)
     return f"""
     <script>
     (function() {{
         var payload = {payload_json};
+        var action = {action_json};
         try {{
             var frames = window.parent.document.querySelectorAll('iframe');
             for (var i = 0; i < frames.length; i++) {{
@@ -748,7 +775,7 @@ def build_updater_html(room_id, users_payload):
                     var anchor = doc.getElementById('geoadjust-map-anchor');
                     if (anchor && anchor.getAttribute('data-room') === "{room_id}") {{
                         frames[i].contentWindow.postMessage(
-                            {{type: 'geoadjust_update', room: "{room_id}", users: payload}}, '*'
+                            {{type: 'geoadjust_update', room: "{room_id}", users: payload, action: action}}, '*'
                         );
                         break;
                     }}
@@ -1022,24 +1049,46 @@ def render_tracking():
 
         with col_map:
             st.subheader("🗺️ Live OpenStreetMap")
-            show_path = st.checkbox("🛣️ Show movement path", value=True, key="show_path")
 
             active_locs = {
                 uid: loc for uid, loc in room_data["locations"].items()
                 if room_data["members"].get(uid, {}).get("time_out") is None
             }
 
+            c_path, c_all, c_sel, c_zoom = st.columns([1.4, 1.5, 1.5, 0.8])
+            with c_path:
+                show_path = st.checkbox("🛣️ Show movement path", value=True, key="show_path")
+            with c_all:
+                btn_zoom_all = st.button("🗺️ Zoom Overall (All Users)", use_container_width=True, key="btn_zoom_overall")
+            with c_sel:
+                user_options = list(active_locs.keys()) if active_locs else [user_id]
+                default_idx = user_options.index(user_id) if user_id in user_options else 0
+                selected_zoom_user = st.selectbox(
+                    "Select user",
+                    options=user_options,
+                    index=default_idx,
+                    label_visibility="collapsed",
+                    key="trk_zoom_user_select",
+                )
+            with c_zoom:
+                btn_zoom_user = st.button("🎯 Zoom", use_container_width=True, key="btn_zoom_user")
+
             if active_locs:
+                # Center ONCE on the current user when opening the map (never forces camera on refresh)
                 if st.session_state["map_center"] is None:
-                    first_loc = next(iter(active_locs.values()))
-                    st.session_state["map_center"] = [first_loc["latitude"], first_loc["longitude"]]
+                    init_loc = active_locs.get(user_id) or next(iter(active_locs.values()))
+                    st.session_state["map_center"] = [init_loc["latitude"], init_loc["longitude"]]
 
                 users_payload = []
                 for uid, u in active_locs.items():
                     online = (now_ts - u["last_seen"]) <= timedelta(seconds=ONLINE_THRESHOLD_SEC)
                     icon_color = u["color"] if online else "grey"
                     icon_url, _ = marker_icon_urls(icon_color)
-                    popup_html = f"<b>User:</b> {html_escape(str(u['user_id']))}<br><b>Lat:</b> {u['latitude']:.5f}<br><b>Lon:</b> {u['longitude']:.5f}"
+                    popup_html = (
+                        f"<b>User:</b> {html_escape(str(u['user_id']))}<br>"
+                        f"<b>Lat:</b> {u['latitude']:.5f}<br>"
+                        f"<b>Lon:</b> {u['longitude']:.5f}"
+                    )
                     path_points = []
                     if show_path:
                         track = room_data.get("tracks", {}).get(uid, [])
@@ -1057,8 +1106,14 @@ def render_tracking():
                     )
                     st.session_state["_map_base_room"] = current_room
 
+                map_action = None
+                if btn_zoom_all:
+                    map_action = {"type": "zoom_all"}
+                elif btn_zoom_user and selected_zoom_user in active_locs:
+                    map_action = {"type": "zoom_user", "user_id": selected_zoom_user, "zoom": 18}
+
                 components.html(st.session_state["_map_base_html"], height=450)
-                components.html(build_updater_html(current_room, users_payload), height=0)
+                components.html(build_updater_html(current_room, users_payload, map_action=map_action), height=0)
 
                 st.markdown("**Active Team Members**")
                 st.dataframe(build_members_table(room_data), use_container_width=True, hide_index=True)
@@ -1069,7 +1124,7 @@ def render_tracking():
                 all_tracked_users = list(room_data.get("tracks", {}).keys())
                 playback_options = ["🌐 All Users (Combined)"] + all_tracked_users
 
-                selected_playback_target = saved_choice(st.selectbox, 
+                selected_playback_target = saved_choice(st.selectbox,
                     "🎯 Choose User Path to View / Playback / Export:",
                     options=playback_options,
                     index=0,
@@ -1844,7 +1899,7 @@ try:
     with tab3:
         render_tracking()
 
-  # =========================================================
+    # =========================================================
     # TAB 5: DATUM TRANSFORMATION & MAP PROJECTION 
     # =========================================================
     with tab4:
@@ -2431,7 +2486,7 @@ try:
                     except Exception as e:
                         st.error(f"Processing error: {e}")
 
-       # -----------------------------------------------------
+        # -----------------------------------------------------
         # UNIFIED TRANSFORMATION OUTPUT TABLE (WITH REMOVE ROW)
         # -----------------------------------------------------
         history = datum_history(st.session_state.get("gdts_results", []))
@@ -2505,7 +2560,7 @@ try:
             render_single_point_downloads(
                 display_df,
                 filename_prefix="All_Transformation_Results",
-                key_prefix="all_history",
+                key_prefix="all_hi8story",
                 report_subtitle="GEOADJUST Datum Transformation & Map Projection Output",
             )
 finally:
