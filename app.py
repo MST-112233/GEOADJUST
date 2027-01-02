@@ -6,17 +6,18 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
+from uuid import uuid4
+from copy import deepcopy
 from html import escape as html_escape
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
-from streamlit_js_eval import get_geolocation, streamlit_js_eval
 from gnss_ui import render_gnss, discard_job
 from portal_auth import authenticate_room, session_authorized
 from input_fields import complete, number_example
-from workspace_state import (registries, current, recover, checkpoint, purge_expired, new_workspace,
+from workspace_state import (registries, current as current_workspace, recover, checkpoint, purge_expired, new_workspace,
                              logout, clear_local, clear_controls, forget, clear_module, saved_uploader, saved_editor, saved_choice, DISCLAIMER, now)
 
 from network_1d import adjust_1d_network
@@ -207,6 +208,89 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool, four_col_format="BS/
     df_raw["From"] = df_raw["From"].astype(str).str.strip()
     df_raw["To"] = df_raw["To"].astype(str).str.strip()
 
+    if "Backsight (m)" in df_raw.columns and "Foresight (m)" in df_raw.columns:
+        df_raw["Backsight (m)"] = pd.to_numeric(df_raw["Backsight (m)"], errors="coerce")
+        df_raw["Foresight (m)"] = pd.to_numeric(df_raw["Foresight (m)"], errors="coerce")
+        df_raw["Diff in Height (m)"] = df_raw["Backsight (m)"] - df_raw["Foresight (m)"]
+    elif "Diff in Height (m)" in df_raw.columns:
+        df_raw["Diff in Height (m)"] = pd.to_numeric(df_raw["Diff in Height (m)"], errors="coerce")
+
+    if "Distance (m)" not in df_raw.columns:
+        df_raw["Distance (m)"] = float("nan")
+    else:
+        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce")
+
+    invalid = df_raw["From"].str.lower().isin(["", "nan", "none"]) | df_raw["To"].str.lower().isin(["", "nan", "none"]) | ~df_raw["Diff in Height (m)"].map(math.isfinite)
+    if invalid.any():
+        raise ValueError(f"Invalid station or observation at data row(s): {list(df_raw.index[invalid] + 1)}")
+    df_raw = df_raw.reset_index(drop=True)
+    return df_raw
+
+
+
+CALCULATION_MODULES = ("1d", "2d", "gnss", "datum")
+
+
+def clear_own_tracking():
+    """Delete only the signed-in user's tracking data, preserving the room."""
+    auth_state = st.session_state.get("app_auth", {})
+    with REGISTRY_LOCK:
+        if current_workspace() is None or not session_authorized(auth_state):
+            return
+        room = GLOBAL_ROOMS_REGISTRY.get(auth_state.get("room_id"))
+        user = auth_state.get("username")
+        if room is not None:
+            room.get("tracks", {}).pop(user, None)
+            room.get("locations", {}).pop(user, None)
+            room["unified_log"] = [
+                row for row in room.get("unified_log", [])
+                if row.get("User_ID") != user
+            ]
+        forget("tracking_role", "show_path", "pb_target_select",
+               "map_center", "map_zoom")
+        for key in ("_last_gps_sample", "_gps_fresh_request", "_gps_pending_focus",
+                    "_gps_request", "_map_base_room", "_map_base_html",
+                    "trk_zoom_user_select", "trk_auto_focus", "show_leave_confirm",
+                    "_playback_html", "_playback_target", "_playback_signature"):
+            st.session_state.pop(key, None)
+        # This key is already persisted by workspace_state.py. Keep GPS paused
+        # so a timed fragment refresh cannot immediately recreate deleted data.
+        st.session_state["tracking_outputs_hidden"] = True
+        checkpoint(module="tracking")
+
+
+@st.dialog("Clear tracking data")
+def confirm_clear_tracking_popup():
+    st.warning("Delete your GPS locations, movement history and sent room messages? "
+               "Other users' records remain. GPS will pause until restarted.")
+    left, right = st.columns(2)
+    if left.button("Confirm clear", type="primary", key="_confirm_tracking_delete"):
+        clear_own_tracking()
+        st.rerun()
+    if right.button("Cancel", key="_cancel_tracking_delete"):
+        st.rerun()
+
+
+@st.dialog("Clear all GEOADJUST data")
+def confirm_clear_all_popup():
+    st.warning("This permanently clears your saved inputs, uploads, adjustments, "
+               "results and tracking history in every module, including your sent "
+               "room messages. Other users' records and portal login are retained. "
+               "Download any reports you need first. GPS will pause until restarted.")
+    left, right = st.columns(2)
+    if left.button("Clear all data", type="primary", key="_confirm_all_delete"):
+        with REGISTRY_LOCK:
+            if current_workspace() is not None and session_authorized(st.session_state["app_auth"]):
+                for module in CALCULATION_MODULES:
+                    clear_module(module, True)
+                    st.session_state.pop("_confirm_clear_" + module, None)
+                clear_own_tracking()
+                checkpoint()
+        st.rerun()
+    if right.button("Cancel", key="_cancel_all_delete"):
+        st.rerun()
+
+
 @st.dialog("🚪 Confirm Log Out")
 def confirm_logout_popup():
     st.warning(
@@ -257,23 +341,6 @@ def confirm_clear_datum_popup():
         if st.button("❌ Cancel", use_container_width=True, key="dlg_cancel_clear_datum"):
             st.rerun()
   
-    if "Backsight (m)" in df_raw.columns and "Foresight (m)" in df_raw.columns:
-        df_raw["Backsight (m)"] = pd.to_numeric(df_raw["Backsight (m)"], errors="coerce")
-        df_raw["Foresight (m)"] = pd.to_numeric(df_raw["Foresight (m)"], errors="coerce")
-        df_raw["Diff in Height (m)"] = df_raw["Backsight (m)"] - df_raw["Foresight (m)"]
-    elif "Diff in Height (m)" in df_raw.columns:
-        df_raw["Diff in Height (m)"] = pd.to_numeric(df_raw["Diff in Height (m)"], errors="coerce")
-
-    if "Distance (m)" not in df_raw.columns:
-        df_raw["Distance (m)"] = float("nan")
-    else:
-        df_raw["Distance (m)"] = pd.to_numeric(df_raw["Distance (m)"], errors="coerce")
-
-    invalid = df_raw["From"].str.lower().isin(["", "nan", "none"]) | df_raw["To"].str.lower().isin(["", "nan", "none"]) | ~df_raw["Diff in Height (m)"].map(math.isfinite)
-    if invalid.any():
-        raise ValueError(f"Invalid station or observation at data row(s): {list(df_raw.index[invalid] + 1)}")
-    df_raw = df_raw.reset_index(drop=True)
-    return df_raw
 
 def lev_weight_settings(key):
     mode = saved_choice(st.selectbox, "Weighting Method", ["auto", "equal", "distance", "setup"], format_func=lambda x: {"auto": "Auto (SD, then distance if complete, otherwise equal)", "equal": "Equal Weighting (Without Distance)", "distance": "Distance-Based Weighting", "setup": "Number of Setups-Based Weighting"}[x], key=key+"_mode")
@@ -324,13 +391,13 @@ def beta_popup():
         st.session_state["_beta_accepted"] = True
         st.rerun()
 
-if st.session_state.get("app_auth", {}).get("logged_in") and (current() is None or not session_authorized(st.session_state["app_auth"])):
+if st.session_state.get("app_auth", {}).get("logged_in") and (current_workspace() is None or not session_authorized(st.session_state["app_auth"])):
     clear_local()
     st.warning("This session expired, was revoked, or was opened in another browser. Please log in again.")
 
 if not st.session_state.get("app_auth", {}).get("logged_in"):
     st.markdown("<h1 class='main-title'>🌐 GEOADJUST</h1>", unsafe_allow_html=True)
-    st.markdown("<h3 style='color:#c62828;text-align:center'>DEV. VERSION</h3>", unsafe_allow_html=True)
+    st.markdown("<h3 style='color:#c62828;text-align:center'>BETA VERSION</h3>", unsafe_allow_html=True)
     st.markdown("<p class='sub-title'>Geodetic Network Adjustment & Spatial Toolkit</p>", unsafe_allow_html=True)
     st.error("**Beta & Research Disclaimer:** " + DISCLAIMER)
     if not st.session_state.get("_beta_accepted"):
@@ -383,18 +450,21 @@ if not st.session_state.get("app_auth", {}).get("logged_in"):
     st.stop()
 
 auth = st.session_state["app_auth"]
-recover(current())
+recover(current_workspace())
 checkpoint()
 st.markdown("<h1 class='main-title'>🌐 GEOADJUST</h1>", unsafe_allow_html=True)
 st.markdown("<h3 style='color:#c62828;text-align:center'>BETA VERSION</h3>", unsafe_allow_html=True)
 st.markdown("<p class='sub-title'>Geodetic Network Adjustment & Spatial Toolkit</p>", unsafe_allow_html=True)
 with st.expander("⚠️ Beta & Research Disclaimer"):
     st.error("**Beta & Research Disclaimer:** " + DISCLAIMER)
-col_greet1, col_greet2 = st.columns([4, 1])
+col_greet1, col_greet2, col_greet3 = st.columns([4, 1.5, 1])
 with col_greet1:
     st.markdown(f"Welcome, **{html_escape(auth['username'])}** | Room ID: **{html_escape(auth['room_id'])}**")
     st.caption("Committed data and outputs are retained for two hours after logout or disconnection. Re-enter the same credentials to recover.")
 with col_greet2:
+    if st.button("🗑️ Clear All Data", key="_clear_all_modules", use_container_width=True):
+        confirm_clear_all_popup()
+with col_greet3:
     if st.button("🚪 Log Out", use_container_width=True):
         confirm_logout_popup()
        
@@ -470,7 +540,10 @@ def log_event(room_data, room_key, user_id, event_type, extra=None):
     }
     if extra:
         entry.update(extra)
-    room_data["unified_log"].append(entry)
+    if event_type == "CHAT_MESSAGE":
+        entry["_message_id"] = uuid4().hex
+    with REGISTRY_LOCK:
+        room_data["unified_log"].append(entry)
 
 
 def build_members_table(room_data):
@@ -499,7 +572,7 @@ def build_members_table(room_data):
 
 def build_log_dataframe(room_data, user_filter=None):
     log = room_data.get("unified_log", [])
-    df = pd.DataFrame(log)
+    df = pd.DataFrame(log).drop(columns=["_message_id"], errors="ignore")
     if df.empty:
         return df
     if user_filter:
@@ -584,6 +657,11 @@ def generate_kml_export(room_data, selected_user="🌐 All Users (Combined)"):
     return ET.tostring(kml, encoding='utf-8', method='xml')
 
 
+def js_json(value):
+    """Serialize data safely for an inline HTML script."""
+    return json.dumps(value, ensure_ascii=True).replace("<", chr(92)+"u003c").replace(">", chr(92)+"u003e").replace("&", chr(92)+"u0026")
+
+
 def build_multi_playback_map_html(room_data, selected_user="🌐 All Users (Combined)"):
     tracks_dict = room_data.get("tracks", {})
     members_dict = room_data.get("members", {})
@@ -600,13 +678,14 @@ def build_multi_playback_map_html(room_data, selected_user="🌐 All Users (Comb
             icon_url, _ = marker_icon_urls(color)
             payload[uid] = {
                 "color": color,
+                "tooltip": html_escape(str(uid)),
                 "icon_url": icon_url,
                 "points": [{"lat": p["lat"], "lon": p["lon"], "time": fmt_time(p["ts"])} for p in track]
             }
             if len(track) > max_steps:
                 max_steps = len(track)
 
-    payload_json = json.dumps(payload)
+    payload_json = js_json(payload)
 
     return f"""
     <div id="playback-container" style="height:380px; width:100%; position:relative;">
@@ -650,7 +729,7 @@ def build_multi_playback_map_html(room_data, selected_user="🌐 All Users (Comb
                 }});
                 
                 markers[uid] = L.marker([uData.points[0].lat, uData.points[0].lon], {{icon: icon}})
-                    .bindTooltip("📍 " + uid)
+                    .bindTooltip("📍 " + uData.tooltip)
                     .addTo(pbMap);
             }});
             
@@ -707,131 +786,119 @@ def build_multi_playback_map_html(room_data, selected_user="🌐 All Users (Comb
     """
 
 
-def build_base_map_html(center, zoom, room_id):
+def build_base_map_html(center, zoom, map_id):
+    # This HTML stays identical throughout the session. Updates are delivered
+    # separately, so Leaflet tiles, marker layers and camera are not recreated.
     return f"""
-    <div id="geoadjust-map-anchor" data-room="{room_id}" style="height:450px;width:100%;">
+    <div id="geoadjust-map-anchor" data-room="{html_escape(map_id, quote=True)}" style="height:450px;width:100%;">
       <div id="geoadjust-leaflet-map" style="height:100%;width:100%;"></div>
     </div>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css" />
     <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
     <script>
-      var geoMap = L.map('geoadjust-leaflet-map').setView([{center[0]}, {center[1]}], {zoom});
+      const mapID = {js_json(map_id)};
+      const geoMap = L.map('geoadjust-leaflet-map').setView({js_json(center)}, {zoom});
       L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-          maxZoom: 19,
-          attribution: '&copy; OpenStreetMap contributors'
+          maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
       }}).addTo(geoMap);
-
-      window.geoadjustMarkers = {{}};
-      window.geoadjustPaths = {{}};
-
-      window.updateMarkers = function(users) {{
-          var seen = {{}};
-          users.forEach(function(u) {{
-              seen[u.id] = true;
-              var latlng = [u.lat, u.lon];
-              var icon = L.icon({{
-                  iconUrl: u.icon_url,
-                  shadowUrl: "{MARKER_SHADOW}",
-                  iconSize: [25, 41],
-                  iconAnchor: [12, 41],
-                  popupAnchor: [1, -34],
-                  shadowSize: [41, 41],
-              }});
-              if (window.geoadjustMarkers[u.id]) {{
-                  window.geoadjustMarkers[u.id].setLatLng(latlng);
-                  window.geoadjustMarkers[u.id].setIcon(icon);
-                  window.geoadjustMarkers[u.id].setPopupContent(u.popup);
-                  window.geoadjustMarkers[u.id].setTooltipContent(u.tooltip);
+      const markers = Object.create(null), paths = Object.create(null);
+      const iconURLs = Object.create(null);
+      let firstSelfFocus = false, lastAction = null, lastVersion = -1;
+      function makeIcon(url) {{
+          return L.icon({{iconUrl:url, shadowUrl:"{MARKER_SHADOW}",
+              iconSize:[25,41], iconAnchor:[12,41], popupAnchor:[1,-34], shadowSize:[41,41]}});
+      }}
+      function updateMarkers(users) {{
+          const seen = new Set();
+          users.forEach(u => {{
+              seen.add(u.id);
+              const latlng = [u.lat,u.lon];
+              if (markers[u.id]) {{
+                  if (!markers[u.id].getLatLng().equals(L.latLng(latlng))) markers[u.id].setLatLng(latlng);
+                  if (iconURLs[u.id] !== u.icon_url) {{
+                      markers[u.id].setIcon(makeIcon(u.icon_url));
+                      iconURLs[u.id] = u.icon_url;
+                  }}
+                  if (markers[u.id].getPopup().getContent() !== u.popup) markers[u.id].setPopupContent(u.popup);
+                  if (markers[u.id].getTooltip().getContent() !== u.tooltip) markers[u.id].setTooltipContent(u.tooltip);
               }} else {{
-                  window.geoadjustMarkers[u.id] = L.marker(latlng, {{icon: icon}})
-                      .addTo(geoMap)
-                      .bindPopup(u.popup)
-                      .bindTooltip(u.tooltip);
+                  markers[u.id] = L.marker(latlng, {{icon:makeIcon(u.icon_url)}})
+                      .addTo(geoMap).bindPopup(u.popup).bindTooltip(u.tooltip);
+                  iconURLs[u.id] = u.icon_url;
               }}
-
               if (u.path && u.path.length > 1) {{
-                  if (window.geoadjustPaths[u.id]) {{
-                      window.geoadjustPaths[u.id].setLatLngs(u.path);
-                      window.geoadjustPaths[u.id].setStyle({{color: u.path_color}});
-                  }} else {{
-                      window.geoadjustPaths[u.id] = L.polyline(u.path, {{
-                          color: u.path_color, weight: 3, opacity: 0.7
-                      }}).addTo(geoMap);
-                  }}
-              }} else if (window.geoadjustPaths[u.id]) {{
-                  geoMap.removeLayer(window.geoadjustPaths[u.id]);
-                  delete window.geoadjustPaths[u.id];
+                  if (paths[u.id]) paths[u.id].setLatLngs(u.path);
+                  else paths[u.id] = L.polyline(u.path, {{color:u.path_color,weight:3,opacity:.7}}).addTo(geoMap);
+              }} else if (paths[u.id]) {{
+                  geoMap.removeLayer(paths[u.id]); delete paths[u.id];
               }}
           }});
-          Object.keys(window.geoadjustMarkers).forEach(function(id) {{
-              if (!seen[id]) {{
-                  geoMap.removeLayer(window.geoadjustMarkers[id]);
-                  delete window.geoadjustMarkers[id];
-                  if (window.geoadjustPaths[id]) {{
-                      geoMap.removeLayer(window.geoadjustPaths[id]);
-                      delete window.geoadjustPaths[id];
-                  }}
+          Object.keys(markers).forEach(id => {{
+              if (!seen.has(id)) {{
+                  geoMap.removeLayer(markers[id]); delete markers[id]; delete iconURLs[id];
+                  if (paths[id]) {{geoMap.removeLayer(paths[id]); delete paths[id];}}
               }}
           }});
-      }};
-
-      window.applyMapAction = function(action) {{
-          if (!action) return;
-          if (action.type === 'zoom_all') {{
-              var ids = Object.keys(window.geoadjustMarkers);
-              if (ids.length === 1) {{
-                  geoMap.setView(window.geoadjustMarkers[ids[0]].getLatLng(), 18, {{animate: true}});
-              }} else if (ids.length > 1) {{
-                  var bounds = L.latLngBounds();
-                  ids.forEach(function(id) {{
-                      bounds.extend(window.geoadjustMarkers[id].getLatLng());
-                  }});
-                  geoMap.fitBounds(bounds, {{padding: [40, 40], maxZoom: 18}});
+      }}
+      window.applyGeoadjustUpdate = function(data) {{
+          if (!data || data.room !== mapID || data.version < lastVersion) return false;
+          lastVersion = data.version;
+          updateMarkers(data.users);
+          const action = data.action;
+          const self = markers[data.self_id];
+          if (action && action.id !== lastAction) {{
+              lastAction = action.id;
+              if (action.type === 'zoom_all') {{
+                  const group = Object.values(markers);
+                  if (group.length === 1) geoMap.setView(group[0].getLatLng(),18,{{animate:true}});
+                  else if (group.length > 1) geoMap.fitBounds(L.latLngBounds(group.map(m=>m.getLatLng())),{{padding:[40,40],maxZoom:18}});
+              }} else if (markers[action.user_id]) {{
+                  const target = markers[action.user_id];
+                  geoMap.setView(target.getLatLng(),18,{{animate:true}});
+                  if (action.user_id === data.self_id) firstSelfFocus = true;
               }}
-          }} else if (action.type === 'zoom_user' && action.user_id) {{
-              var target = window.geoadjustMarkers[action.user_id];
-              if (target) {{
-                  geoMap.setView(target.getLatLng(), action.zoom || 18, {{animate: true}});
-                  target.openPopup();
-              }}
-          }}
-      }};
-
-      window.addEventListener('message', function(event) {{
-          if (event.data && event.data.type === 'geoadjust_update' && event.data.room === "{room_id}") {{
-              window.updateMarkers(event.data.users);
-              if (event.data.action) {{
-                  window.applyMapAction(event.data.action);
+          }} else if (data.follow && self) {{
+              if (!firstSelfFocus) {{
+                  geoMap.setView(self.getLatLng(),18,{{animate:false}});
+                  firstSelfFocus = true;
+              }} else if (geoMap.getCenter().distanceTo(self.getLatLng()) > 0.5) {{
+                  geoMap.panTo(self.getLatLng(),{{animate:true,duration:.35}});
               }}
           }}
-      }});
+          return true;
+      }};
+      // Correct map dimensions when switching from another Streamlit tab.
+      const observer = new ResizeObserver(() => geoMap.invalidateSize({{pan:false,debounceMoveend:true}}));
+      observer.observe(document.getElementById('geoadjust-map-anchor'));
     </script>
     """
 
 
-def build_updater_html(room_id, users_payload, map_action=None):
-    payload_json = json.dumps(users_payload)
-    action_json = json.dumps(map_action)
+def build_updater_html(map_id, users_payload, user_id, follow, map_action=None):
+    data = js_json({"room": map_id, "users": users_payload, "self_id": user_id,
+                    "follow": follow, "action": map_action, "version": time.time_ns() // 1000})
     return f"""
     <script>
-    (function() {{
-        var payload = {payload_json};
-        var action = {action_json};
-        try {{
-            var frames = window.parent.document.querySelectorAll('iframe');
-            for (var i = 0; i < frames.length; i++) {{
-                try {{
-                    var doc = frames[i].contentDocument || frames[i].contentWindow.document;
-                    var anchor = doc.getElementById('geoadjust-map-anchor');
-                    if (anchor && anchor.getAttribute('data-room') === "{room_id}") {{
-                        frames[i].contentWindow.postMessage(
-                            {{type: 'geoadjust_update', room: "{room_id}", users: payload, action: action}}, '*'
-                        );
-                        break;
-                    }}
-                }} catch (inner) {{ }}
-            }}
-        }} catch (e) {{ }}
+    (() => {{
+        const data = {data};
+        let attempts = 0;
+        function deliver() {{
+            try {{
+                for (const frame of window.parent.document.querySelectorAll('iframe')) {{
+                    try {{
+                        const anchor = frame.contentDocument?.getElementById('geoadjust-map-anchor');
+                        if (anchor?.dataset.room === data.room &&
+                            typeof frame.contentWindow.applyGeoadjustUpdate === 'function') {{
+                            frame.contentWindow.applyGeoadjustUpdate(data);
+                            return;
+                        }}
+                    }} catch (_) {{}}
+                }}
+            }} catch (_) {{}}
+            // Leaflet may still be loading, particularly on a mobile connection.
+            if (++attempts < 40) setTimeout(deliver, 250);
+        }}
+        deliver();
     }})();
     </script>
     """
@@ -964,271 +1031,361 @@ def datum_history(saved):
     return list(saved)
 
 
+# Minimal first-party Streamlit component: the browser owns the GPS watch, not
+# the Python rerun. No additional repository file or Python package is required.
+GPS_COMPONENT_HTML = """<!doctype html><html><head><meta charset="utf-8"></head><body>
+<script>
+let watch = null, timer = null, running = false, generation = null, wake = null;
+let lastFix = 0, lastSent = 0, lastError = null, requestBusy = false;
+const options = {enableHighAccuracy:true, maximumAge:0, timeout:15000};
+function send(type, data={}) {
+    window.parent.postMessage({isStreamlitMessage:true, type, ...data}, "*");
+}
+async function keepAwake(token) {
+    try {
+        if (!running || generation !== token || wake || !navigator.wakeLock) return;
+        const lock = await navigator.wakeLock.request("screen");
+        if (!running || generation !== token) { await lock.release(); return; }
+        wake = lock;
+        lock.addEventListener("release", () => { if (wake === lock) wake = null; });
+    } catch (_) {}
+}
+function stop() {
+    running = false;
+    if (wake) { wake.release().catch(()=>{}); wake = null; }
+    if (watch !== null && navigator.geolocation) navigator.geolocation.clearWatch(watch);
+    if (timer !== null) clearInterval(timer);
+    watch = timer = null;
+    requestBusy = false;
+}
+function start(token) {
+    stop();
+    generation = token;
+    running = true;
+    keepAwake(token);
+    lastFix = lastSent = 0;
+    lastError = null;
+    if (!navigator.geolocation) {
+        send("streamlit:setComponentValue", {value:{request:token,error:"GPS is not supported by this browser."},dataType:"json"});
+        return;
+    }
+    function success(p) {
+        if (!running || generation !== token) return;
+        lastFix = Date.now();
+        if (lastFix-lastSent < 4000) return;
+        lastSent = lastFix;
+        lastError = null;
+        const c = p.coords;
+        send("streamlit:setComponentValue", {value:{request:token,timestamp:p.timestamp,
+            coords:{latitude:c.latitude,longitude:c.longitude,altitude:c.altitude,accuracy:c.accuracy}},dataType:"json"});
+    }
+    function failure(e) {
+        if (!running || generation !== token) return;
+        const msg = e.message || "GPS signal unavailable";
+        if (msg === lastError) return;
+        lastError = msg;
+        send("streamlit:setComponentValue", {value:{request:token,error:msg},dataType:"json"});
+    }
+    watch = navigator.geolocation.watchPosition(success, failure, options);
+    // A stationary receiver may not generate watch events; request a new fix
+    // when needed so its online status also remains accurate.
+    timer = setInterval(() => {
+        if (!running || generation !== token || requestBusy || Date.now()-lastFix < 8000) return;
+        requestBusy = true;
+        navigator.geolocation.getCurrentPosition(p => {
+            if (generation === token) {requestBusy=false; success(p);}
+        }, e => {
+            if (generation === token) {requestBusy=false; failure(e);}
+        }, options);
+    }, 8000);
+}
+window.addEventListener("message", e => {
+    if (e.source !== window.parent || e.data?.type !== "streamlit:render") return;
+    const a = e.data.args || {};
+    if (!a.enabled) { stop(); generation = null; }
+    else if (!running || generation !== a.request) start(a.request);
+});
+document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && running) keepAwake(generation);
+});
+window.addEventListener("pagehide", stop);
+send("streamlit:componentReady", {apiVersion:1});
+send("streamlit:setFrameHeight", {height:0});
+</script></body></html>"""
+
+
+@st.cache_resource
+def live_gps_component():
+    from pathlib import Path
+    from tempfile import mkdtemp
+    path = Path(mkdtemp(prefix="geoadjust_gps_"))
+    (path / "index.html").write_text(GPS_COMPONENT_HTML, encoding="utf-8")
+    return components.declare_component("geoadjust_live_gps", path=str(path))
+
+
+def new_gps_request():
+    st.session_state["_gps_request"] = uuid4().hex
+    st.session_state["_gps_pending_focus"] = True
+    st.session_state["tracking_outputs_hidden"] = False
+
+
+def valid_gps_sample(loc, request):
+    if not isinstance(loc, dict) or loc.get("request") != request:
+        return None
+    coords = loc.get("coords")
+    if not isinstance(coords, dict):
+        return None
+    try:
+        lat, lon = float(coords["latitude"]), float(coords["longitude"])
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return None
+        timestamp = float(loc["timestamp"])
+        if not math.isfinite(timestamp) or timestamp <= 0:
+            return None
+        alt = coords.get("altitude")
+        alt = float(alt) if alt is not None and math.isfinite(float(alt)) else None
+        acc = coords.get("accuracy")
+        acc = float(acc) if acc is not None and math.isfinite(float(acc)) and float(acc) >= 0 else None
+        return (timestamp, lat, lon, alt, acc)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return None
+
+
+def notify_room_chat(room_data, user_id):
+    # IDs survive log deletions, unlike list indexes or second-resolution time.
+    with REGISTRY_LOCK:
+        chat = [row for row in room_data.get("unified_log", []) if row["Event_Type"] == "CHAT_MESSAGE"]
+        for row in chat:
+            row.setdefault("_message_id", uuid4().hex)
+        incoming = [row for row in chat if row["User_ID"] != user_id]
+        ids = {row["_message_id"] for row in incoming}
+        seen = st.session_state.get("_chat_seen_ids")
+        fresh = [] if seen is None else [row for row in incoming if row["_message_id"] not in seen]
+        st.session_state["_chat_seen_ids"] = ids
+        snapshot = deepcopy(chat)
+    if fresh:
+        latest = fresh[-1]
+        message = str(latest["Chat_Message"])
+        sender = str(latest["User_ID"])
+        prefix = f"{len(fresh)} new room messages. Latest from " if len(fresh) > 1 else "New room message from "
+        st.toast(prefix + sender + ": " + message[:140], icon="💬")
+    return snapshot
+
+
 @st.fragment(run_every=10)
 def render_tracking():
-    if current() is None or not session_authorized(st.session_state.get("app_auth", {})):
+    if current_workspace() is None or not session_authorized(st.session_state.get("app_auth", {})):
         st.rerun()
     try:
         st.header("📍 Real-Time Tracking & Room Collaboration")
-        current_room = auth["room_id"]
-        user_id = auth["username"]
-        if "tracking_role" not in st.session_state:
-            st.session_state["tracking_role"] = "Field Surveyor"
-        selected_role = saved_choice(st.selectbox, "🎯 Tracking Role", ["Field Surveyor", "🏢 Control Center (Office)"], key="tracking_role")
-        if "show_leave_confirm" not in st.session_state:
-            st.session_state["show_leave_confirm"] = False
-        if "map_center" not in st.session_state:
-            st.session_state["map_center"] = None
-        if "map_zoom" not in st.session_state:
-            st.session_state["map_zoom"] = 16
-        if "_map_base_room" not in st.session_state:
-            st.session_state["_map_base_room"] = None
-        if current_room not in GLOBAL_ROOMS_REGISTRY:
-            GLOBAL_ROOMS_REGISTRY[current_room] = {"credential_revision": auth["credential_revision"], "members": {}, "locations": {}, "unified_log": [], "tracks": {}}
-        room_data = GLOBAL_ROOMS_REGISTRY[current_room]
-        if room_data.get("credential_revision") != auth["credential_revision"]:
-            st.error("Tracking room password mismatch. Please log out and rejoin.")
-            return
-        if user_id not in room_data["members"]:
-            color_idx = len(room_data["members"]) % len(COLOR_PALETTE)
-            room_data["members"][user_id] = {"role": selected_role, "color": COLOR_PALETTE[color_idx], "time_in": now_local(), "time_out": None, "last_heartbeat": now_local()}
-            log_event(room_data, current_room, user_id, "JOIN")
-        else:
+        current_room, user_id = auth["room_id"], auth["username"]
+        selected_role = saved_choice(st.selectbox, "🎯 Tracking Role",
+            ["Field Surveyor", "🏢 Control Center (Office)"], key="tracking_role")
+        is_admin = "Control Center" in selected_role
+        with REGISTRY_LOCK:
+            room_data = GLOBAL_ROOMS_REGISTRY.setdefault(current_room, {
+                "credential_revision": auth["credential_revision"], "members": {},
+                "locations": {}, "unified_log": [], "tracks": {}})
+            if room_data.get("credential_revision") != auth["credential_revision"]:
+                st.error("Tracking room password mismatch. Please log out and rejoin.")
+                return
+            if user_id not in room_data["members"]:
+                color_idx = len(room_data["members"]) % len(COLOR_PALETTE)
+                room_data["members"][user_id] = {"role": selected_role,
+                    "color": COLOR_PALETTE[color_idx], "time_in": now_local(),
+                    "time_out": None, "last_heartbeat": now_local()}
+                if not st.session_state.get("tracking_outputs_hidden", False):
+                    log_event(room_data, current_room, user_id, "JOIN")
             member = room_data["members"][user_id]
             if member.get("time_out") is not None:
                 member["time_out"] = None
-                log_event(room_data, current_room, user_id, "REJOIN")
+                if not st.session_state.get("tracking_outputs_hidden", False):
+                    log_event(room_data, current_room, user_id, "REJOIN")
             member["role"] = selected_role
-        current_room = auth["room_id"]
-        user_id = auth["username"]
-        is_admin = "Control Center" in st.session_state.get("tracking_role", "Field Surveyor")
-        room_data = GLOBAL_ROOMS_REGISTRY.get(current_room)
-
-        if not room_data or user_id not in room_data.get("members", {}):
-            st.error("Room session expired or room closed. Please rejoin.")
-            logout()
-            st.rerun()
-
-        refresh_count = int(time.time() // 10)
-
-        loc = get_geolocation(component_key=f"geo_{refresh_count}")
-        net_online = streamlit_js_eval(js_expressions="navigator.onLine", key=f"net_online_{refresh_count}")
-        net_type = streamlit_js_eval(js_expressions="navigator.connection ? navigator.connection.effectiveType : 'unknown'", key=f"net_type_{refresh_count}")
-
-        now_ts = now_local()
-        current_time_str = fmt_time(now_ts)
-        current_date_str = now_ts.strftime("%Y-%m-%d")
-
-        room_data["members"][user_id]["last_heartbeat"] = now_ts
-
-        if not st.session_state.get("_wakelock_requested"):
-            components.html(build_wakelock_html(), height=0)
-            st.session_state["_wakelock_requested"] = True
-
-        current_gps_quality = "🔴 No Fix"
-        if loc and "coords" in loc:
-            coords = loc["coords"]
-            lat = coords.get("latitude")
-            lon = coords.get("longitude")
-            alt = coords.get("altitude") if coords.get("altitude") is not None else 0.0
-            acc = coords.get("accuracy") if coords.get("accuracy") is not None else 0.0
-            current_gps_quality = gps_quality_label(acc)
-
-            user_color = room_data["members"][user_id]["color"]
-
-            tracks = room_data.setdefault("tracks", {})
-            track = tracks.setdefault(user_id, [])
-            sample_key = (refresh_count, lat, lon, alt, acc)
-            if st.session_state.get("_last_gps_sample") != sample_key:
-                track.append({"lat": lat, "lon": lon, "alt": alt, "ts": now_ts})
-
-            room_data["locations"][user_id] = {
-                "user_id": user_id,
-                "latitude": lat,
-                "longitude": lon,
-                "altitude_m": alt,
-                "accuracy_m": acc,
-                "updated_at": current_time_str,
-                "last_seen": now_ts,
-                "color": user_color,
-            }
-
-            if st.session_state.get("_last_gps_sample") != sample_key:
-                log_event(room_data, current_room, user_id, "GPS_UPDATE",
-                          extra={"Latitude": lat, "Longitude": lon, "Altitude_m": round(alt, 2), "Accuracy_m": round(acc, 2)})
-                st.session_state["_last_gps_sample"] = sample_key
-        else:
-            st.warning("⏳ Awaiting Browser GPS Permissions / Signal...")
+            member["last_heartbeat"] = now_local()
 
         head_col1, head_col2 = st.columns([3, 1])
         with head_col1:
-            st.subheader(f"📍 Room: `{current_room}`")
-            st.caption(f"Logged in as **{user_id}** ({'Control Center Admin' if is_admin else 'Field Surveyor'})")
+            st.subheader(f"📍 Room: {current_room}")
+            st.caption(f"Logged in as {user_id} ({'Control Center Admin' if is_admin else 'Field Surveyor'})")
         with head_col2:
-            if st.button("🚪 Leave Room", use_container_width=True):
+            if st.button("🚪 Leave Room", use_container_width=True, key="_tracking_leave"):
                 st.session_state["show_leave_confirm"] = True
-                st.rerun()
 
-        if st.session_state["show_leave_confirm"]:
-            st.warning("⚠️ **Before you leave** — please download your logs if needed.")
+        if st.session_state.get("show_leave_confirm"):
+            st.warning("Download any logs you need before leaving.")
             dl_col, confirm_col, cancel_col = st.columns(3)
-            with dl_col:
-                if room_data["unified_log"]:
-                    st.download_button(
-                        "📥 Download Log (.xlsx)",
-                        data=build_full_log_workbook(room_data),
-                        file_name=f"Log_{current_room}_{today_str()}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True,
-                    )
-            with confirm_col:
-                if st.button("✅ Confirm Leave", type="primary", use_container_width=True):
+            dl_col.download_button("📥 Download Log (.xlsx)", data=build_full_log_workbook(deepcopy(room_data)),
+                file_name=f"Log_{current_room}_{today_str()}.xlsx", use_container_width=True,
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            if confirm_col.button("✅ Confirm Leave", type="primary", use_container_width=True):
+                with REGISTRY_LOCK:
                     room_data["members"][user_id]["time_out"] = now_local()
                     room_data["locations"].pop(user_id, None)
                     log_event(room_data, current_room, user_id, "LEAVE")
-
                     logout()
-                    st.rerun()
-            with cancel_col:
-                if st.button("❌ Cancel", use_container_width=True):
-                    st.session_state["show_leave_confirm"] = False
-                    st.rerun()
+                st.rerun()
+            if cancel_col.button("❌ Cancel", use_container_width=True):
+                st.session_state["show_leave_confirm"] = False
+                st.rerun()
             return
 
-        col_map, col_chat = st.columns([2, 1])
+        # GPS actions only change the watch's request token, never the map.
+        paused = st.session_state.get("tracking_outputs_hidden", False)
+        controls = st.columns(3)
+        if controls[0].button("🔄 Restart GPS", key="_restart_gps", use_container_width=True):
+            new_gps_request()
+        if controls[1].button("📍 Refresh my location", key="_refresh_gps", use_container_width=True):
+            new_gps_request()
+        if controls[2].button("🗑️ Clear tracking records", key="_clear_tracking", use_container_width=True):
+            confirm_clear_tracking_popup()
+        paused = st.session_state.get("tracking_outputs_hidden", False)
+        request = st.session_state.setdefault("_gps_request", uuid4().hex)
+        loc = live_gps_component()(request=request, enabled=not paused, key="_geoadjust_gps_watch", default=None)
+        if not paused:
+            sample = valid_gps_sample(loc, request)
+        else:
+            sample = None
 
+        now_ts = now_local()
+        fresh_fix = False
+        if sample is not None:
+            timestamp, lat, lon, alt, acc = sample
+            sample_key = (request, timestamp, lat, lon)
+            if st.session_state.get("_last_gps_sample") != sample_key:
+                with REGISTRY_LOCK:
+                    if current_workspace() is None or not session_authorized(auth):
+                        st.rerun()
+                    room_data["tracks"].setdefault(user_id, []).append(
+                        {"lat": lat, "lon": lon, "alt": alt if alt is not None else 0.0, "ts": now_ts})
+                    room_data["locations"][user_id] = {
+                        "user_id":user_id,"latitude":lat,"longitude":lon,"altitude_m":alt,
+                        "accuracy_m":acc,"updated_at":fmt_time(now_ts),"last_seen":now_ts,
+                        "color":room_data["members"][user_id]["color"]}
+                    log_event(room_data, current_room, user_id, "GPS_UPDATE", extra={
+                        "Latitude":lat,"Longitude":lon,"Altitude_m":round(alt,2) if alt is not None else None,
+                        "Accuracy_m":round(acc,2) if acc is not None else None})
+                st.session_state["_last_gps_sample"] = sample_key
+                fresh_fix = True
+
+        with REGISTRY_LOCK:
+            view = deepcopy(room_data)
+        own_loc = view["locations"].get(user_id)
+        if paused:
+            status = "GPS paused — press Restart GPS to begin recording again."
+        elif isinstance(loc, dict) and loc.get("request") == request and loc.get("error"):
+            status = "GPS: " + str(loc["error"]) + " — restart GPS or check browser location permissions."
+        elif own_loc is None or st.session_state.get("_gps_pending_focus"):
+            status = "⏳ Waiting for a fresh GPS fix…"
+        else:
+            status = f"{gps_quality_label(own_loc['accuracy_m'])} | Last GPS fix: {own_loc['updated_at']}"
+        st.caption(status)
+
+        # Stable map position in the layout, even before the first GPS fix.
+        col_map, col_chat = st.columns([2, 1])
         with col_map:
             st.subheader("🗺️ Live OpenStreetMap")
+            active_locs = {uid: location for uid, location in view["locations"].items()
+                           if view["members"].get(uid, {}).get("time_out") is None}
 
-            active_locs = {
-                uid: loc for uid, loc in room_data["locations"].items()
-                if room_data["members"].get(uid, {}).get("time_out") is None
-            }
+            c_follow, c_path = st.columns(2)
+            follow = c_follow.checkbox("🎯 Auto-focus on my position", value=True, key="trk_auto_focus")
+            show_path = c_path.checkbox("🛣️ Show movement path", value=True, key="show_path")
+            c_all, c_sel, c_zoom = st.columns([1.2, 1.4, .8])
+            def disable_follow():
+                st.session_state["trk_auto_focus"] = False
+                st.session_state["_gps_pending_focus"] = False
+            btn_zoom_all = c_all.button("Zoom All Users", key="btn_zoom_overall", on_click=disable_follow,
+                                       use_container_width=True)
+            user_options = list(active_locs) or [user_id]
+            if st.session_state.get("trk_zoom_user_select") not in user_options:
+                st.session_state.pop("trk_zoom_user_select", None)
+            selected_zoom_user = c_sel.selectbox("Select user", user_options,
+                index=user_options.index(user_id) if user_id in user_options else 0,
+                label_visibility="collapsed", key="trk_zoom_user_select")
+            btn_zoom_user = c_zoom.button("🎯 Zoom", key="btn_zoom_user", on_click=disable_follow,
+                                         use_container_width=True)
+            map_id = auth["token"]
+            if st.session_state.get("_map_base_room") != map_id:
+                initial = own_loc or next(iter(active_locs.values()), None)
+                center = [initial["latitude"],initial["longitude"]] if initial else [4.2,109.0]
+                st.session_state["_map_base_html"] = build_base_map_html(center, 16 if initial else 5, map_id)
+                st.session_state["_map_base_room"] = map_id
 
-            c_path, c_all, c_sel, c_zoom = st.columns([1.4, 1.5, 1.5, 0.8])
-            with c_path:
-                show_path = st.checkbox("🛣️ Show movement path", value=True, key="show_path")
-            with c_all:
-                btn_zoom_all = st.button("🗺️ Zoom Overall (All Users)", use_container_width=True, key="btn_zoom_overall")
-            with c_sel:
-                user_options = list(active_locs.keys()) if active_locs else [user_id]
-                default_idx = user_options.index(user_id) if user_id in user_options else 0
-                selected_zoom_user = st.selectbox(
-                    "Select user",
-                    options=user_options,
-                    index=default_idx,
-                    label_visibility="collapsed",
-                    key="trk_zoom_user_select",
-                )
-            with c_zoom:
-                btn_zoom_user = st.button("🎯 Zoom", use_container_width=True, key="btn_zoom_user")
+            users_payload = []
+            for uid, info in active_locs.items():
+                online = (now_ts - info["last_seen"]) <= timedelta(seconds=ONLINE_THRESHOLD_SEC)
+                icon_url, _ = marker_icon_urls(info["color"] if online else "grey")
+                popup = (f"<b>User:</b> {html_escape(str(uid))}<br>"
+                         f"<b>Lat:</b> {info['latitude']:.5f}<br><b>Lon:</b> {info['longitude']:.5f}")
+                track = view.get("tracks", {}).get(uid, [])
+                path_points = [[p["lat"],p["lon"]] for p in track] if show_path else []
+                users_payload.append({"id":uid,"lat":info["latitude"],"lon":info["longitude"],
+                    "icon_url":icon_url,"popup":popup,"tooltip":"📍 "+html_escape(str(uid)),
+                    "path":path_points,"path_color":info["color"]})
 
-            if active_locs:
-                # Center ONCE on the current user when opening the map (never forces camera on refresh)
-                if st.session_state["map_center"] is None:
-                    init_loc = active_locs.get(user_id) or next(iter(active_locs.values()))
-                    st.session_state["map_center"] = [init_loc["latitude"], init_loc["longitude"]]
+            action = None
+            if btn_zoom_all:
+                action = {"type":"zoom_all","id":uuid4().hex}
+            elif btn_zoom_user and selected_zoom_user in active_locs:
+                action = {"type":"zoom_user","user_id":selected_zoom_user,"id":uuid4().hex}
+            elif fresh_fix and st.session_state.get("_gps_pending_focus"):
+                action = {"type":"zoom_user","user_id":user_id,"id":uuid4().hex}
+                st.session_state["_gps_pending_focus"] = False
+            # Never replace the live map's HTML on GPS/room updates.
+            components.html(st.session_state["_map_base_html"], height=450)
+            components.html(build_updater_html(map_id, users_payload, user_id, follow, action), height=0)
+            st.markdown("**Active Team Members**")
+            st.dataframe(build_members_table(view), use_container_width=True, hide_index=True)
 
-                users_payload = []
-                for uid, u in active_locs.items():
-                    online = (now_ts - u["last_seen"]) <= timedelta(seconds=ONLINE_THRESHOLD_SEC)
-                    icon_color = u["color"] if online else "grey"
-                    icon_url, _ = marker_icon_urls(icon_color)
-                    popup_html = (
-                        f"<b>User:</b> {html_escape(str(u['user_id']))}<br>"
-                        f"<b>Lat:</b> {u['latitude']:.5f}<br>"
-                        f"<b>Lon:</b> {u['longitude']:.5f}"
-                    )
-                    path_points = []
-                    if show_path:
-                        track = room_data.get("tracks", {}).get(uid, [])
-                        path_points = [[p["lat"], p["lon"]] for p in track]
-
-                    users_payload.append({
-                        "id": uid, "lat": u["latitude"], "lon": u["longitude"],
-                        "icon_url": icon_url, "popup": popup_html, "tooltip": f"📍 {u['user_id']}",
-                        "path": path_points, "path_color": u["color"]
-                    })
-
-                if st.session_state.get("_map_base_room") != current_room:
-                    st.session_state["_map_base_html"] = build_base_map_html(
-                        st.session_state["map_center"], st.session_state["map_zoom"], current_room
-                    )
-                    st.session_state["_map_base_room"] = current_room
-
-                map_action = None
-                if btn_zoom_all:
-                    map_action = {"type": "zoom_all"}
-                elif btn_zoom_user and selected_zoom_user in active_locs:
-                    map_action = {"type": "zoom_user", "user_id": selected_zoom_user, "zoom": 18}
-
-                components.html(st.session_state["_map_base_html"], height=450)
-                components.html(build_updater_html(current_room, users_payload, map_action=map_action), height=0)
-
-                st.markdown("**Active Team Members**")
-                st.dataframe(build_members_table(room_data), use_container_width=True, hide_index=True)
-
-                st.markdown("---")
-                st.subheader("🎬 Path Playback & KML Export Settings")
-
-                all_tracked_users = list(room_data.get("tracks", {}).keys())
-                playback_options = ["🌐 All Users (Combined)"] + all_tracked_users
-
-                selected_playback_target = saved_choice(st.selectbox,
-                    "🎯 Choose User Path to View / Playback / Export:",
-                    options=playback_options,
-                    index=0,
-                    key="pb_target_select"
-                )
-
-                components.html(build_multi_playback_map_html(room_data, selected_playback_target), height=390)
-
-                kml_export_data = generate_kml_export(room_data, selected_playback_target)
-                target_filename = selected_playback_target.replace(" ", "_").replace("🌐_", "")
-
-                st.download_button(
-                    label=f"🌐 Download KML Path for '{selected_playback_target}'",
-                    data=kml_export_data,
-                    file_name=f"Path_{current_room}_{target_filename}_{today_str()}.kml",
-                    mime="application/vnd.google-earth.kml+xml",
-                    use_container_width=True,
-                    key="dl_flexible_kml",
-                )
-
-            else:
-                st.info("No active team members sharing GPS coordinates in this room.")
+            with st.expander("🎬 Path Playback & KML Export"):
+                playback_options = ["🌐 All Users (Combined)"] + list(view.get("tracks", {}))
+                target = saved_choice(st.selectbox, "Choose user path", options=playback_options,
+                                      key="pb_target_select")
+                # Playback updates only when requested; the live map remains independent.
+                pb_sig = (target, tuple(sorted((uid, len(points)) for uid, points in view.get("tracks", {}).items()
+                                               if target == playback_options[0] or target == uid)))
+                refresh_pb = st.button("Refresh playback map", key="_refresh_playback")
+                cached_target = st.session_state.get("_playback_target")
+                old_sig = st.session_state.get("_playback_signature")
+                old_counts = dict(old_sig[1]) if old_sig else {}
+                new_counts = dict(pb_sig[1])
+                track_deleted = any(new_counts.get(uid, 0) < count for uid, count in old_counts.items())
+                if refresh_pb or track_deleted or cached_target != target or "_playback_html" not in st.session_state:
+                    st.session_state["_playback_html"] = build_multi_playback_map_html(view, target)
+                    st.session_state["_playback_target"] = target
+                    st.session_state["_playback_signature"] = pb_sig
+                if st.session_state.get("_playback_signature") != pb_sig:
+                    st.caption("New track points available. Refresh playback map to view them.")
+                components.html(st.session_state["_playback_html"], height=390)
+                st.download_button(f"🌐 Download KML Path for '{target}'",
+                    generate_kml_export(view, target), f"Path_{current_room}_{target}_{today_str()}.kml",
+                    mime="application/vnd.google-earth.kml+xml", use_container_width=True, key="dl_flexible_kml")
 
         with col_chat:
             st.subheader("💬 Room Chat")
             with st.form("send_chat_form", clear_on_submit=True):
                 chat_msg = st.text_input("Message:", placeholder="Type a message…")
                 btn_send = st.form_submit_button("Send", use_container_width=True)
-
-                if btn_send and chat_msg.strip():
-                    log_event(room_data, current_room, user_id, "CHAT_MESSAGE", extra={"Chat_Message": chat_msg.strip()})
-                    st.rerun()
-
-            chat_events = [log for log in room_data["unified_log"] if log["Event_Type"] == "CHAT_MESSAGE"]
-            if chat_events:
-                chat_container = st.container(height=300)
-                with chat_container:
-                    for msg in reversed(chat_events):
-                        time_only = msg["Timestamp"].split(" ")[1]
-                        st.markdown(f"**{msg['User_ID']}** ({time_only}): {msg['Chat_Message']}")
+            if btn_send and chat_msg.strip():
+                log_event(room_data, current_room, user_id, "CHAT_MESSAGE",
+                          extra={"Chat_Message":chat_msg.strip()})
+            chat_events = notify_room_chat(room_data, user_id)
+            with st.container(height=300):
+                if not chat_events:
+                    st.caption("No messages yet.")
+                for msg in reversed(chat_events):
+                    st.text(f"{msg['User_ID']} ({msg['Timestamp'].split(' ')[-1]}): {msg['Chat_Message']}")
 
         st.markdown("---")
         st.subheader("📜 Logging Data — Overall")
-        df_overall = build_log_dataframe(room_data)
-        if not df_overall.empty:
-            st.dataframe(df_overall.head(20), use_container_width=True, hide_index=True, height=280)
-
-        st.download_button(
-            label="📥 Download Full Log (.xlsx)",
-            data=build_full_log_workbook(room_data),
-            file_name=f"Log_{current_room}_{today_str()}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
-        )
+        with REGISTRY_LOCK:
+            view = deepcopy(room_data)
+        df_overall = build_log_dataframe(view)
+        st.dataframe(df_overall.head(20), use_container_width=True, hide_index=True, height=280)
+        st.download_button("📥 Download Full Log (.xlsx)", build_full_log_workbook(view),
+            f"Log_{current_room}_{today_str()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
     finally:
         checkpoint(module="tracking")
 
