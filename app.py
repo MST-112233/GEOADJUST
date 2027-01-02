@@ -207,6 +207,56 @@ def parse_1d_uploaded_file(uploaded_file, has_header: bool, four_col_format="BS/
     df_raw["From"] = df_raw["From"].astype(str).str.strip()
     df_raw["To"] = df_raw["To"].astype(str).str.strip()
 
+@st.dialog("🚪 Confirm Log Out")
+def confirm_logout_popup():
+    st.warning(
+        "⚠️ **Reminder before leaving:** Please make sure you have downloaded any "
+        "data, logs, or PDF/CSV/Excel/KML reports you need before logging out."
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("✅ Yes, Log Out", type="primary", use_container_width=True, key="dlg_confirm_logout"):
+            logout()
+            st.rerun()
+    with c2:
+        if st.button("❌ Cancel", use_container_width=True, key="dlg_cancel_logout"):
+            st.rerun()
+
+
+@st.dialog("🗑️ Clear All 1D Levelling Records")
+def confirm_clear_1d_popup():
+    st.warning(
+        "⚠️ **Reminder:** Clearing all records will remove your entered 1D observations. "
+        "Please download your PDF report first if you still need it."
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("✅ Yes, Clear Records", type="primary", use_container_width=True, key="dlg_confirm_clear_1d"):
+            st.session_state["manual_records"] = []
+            st.session_state.pop("results_1d", None)
+            forget("lev_records_editor")
+            st.rerun()
+    with c2:
+        if st.button("❌ Cancel", use_container_width=True, key="dlg_cancel_clear_1d"):
+            st.rerun()
+
+
+@st.dialog("🧹 Clear All Transformation Records")
+def confirm_clear_datum_popup():
+    st.warning(
+        "⚠️ **Reminder:** Clearing all records will delete your saved transformation output table. "
+        "Please download your CSV/PDF report first if you still need it."
+    )
+    c1, c2 = st.columns(2)
+    with c1:
+        if st.button("✅ Yes, Clear All", type="primary", use_container_width=True, key="dlg_confirm_clear_datum"):
+            st.session_state["gdts_results"] = []
+            st.session_state["gdts_editor_ver"] = st.session_state.get("gdts_editor_ver", 0) + 1
+            st.rerun()
+    with c2:
+        if st.button("❌ Cancel", use_container_width=True, key="dlg_cancel_clear_datum"):
+            st.rerun()
+  
     if "Backsight (m)" in df_raw.columns and "Foresight (m)" in df_raw.columns:
         df_raw["Backsight (m)"] = pd.to_numeric(df_raw["Backsight (m)"], errors="coerce")
         df_raw["Foresight (m)"] = pd.to_numeric(df_raw["Foresight (m)"], errors="coerce")
@@ -346,8 +396,8 @@ with col_greet1:
     st.caption("Committed data and outputs are retained for two hours after logout or disconnection. Re-enter the same credentials to recover.")
 with col_greet2:
     if st.button("🚪 Log Out", use_container_width=True):
-        logout()
-        st.rerun()
+        confirm_logout_popup()
+       
 
 COLOR_PALETTE = ["blue", "red", "green", "orange", "violet", "gold", "black"]
 COLOR_EMOJI = {
@@ -1555,9 +1605,8 @@ try:
                                 st.error(f"Cannot save changes: {exc}")
                     with c_clear:
                         if st.button("🗑️ Clear All Records", use_container_width=True):
-                            st.session_state["_confirm_clear_1d"] = True
-                            st.rerun()
-
+                            confirm_clear_1d_popup()
+                      
                 col_nav1, col_nav2 = st.columns(2)
                 with col_nav1:
                     if st.button("⬅️ Back to Project Info", use_container_width=True):
@@ -2553,9 +2602,7 @@ try:
                         st.rerun()
             with btn_col2:
                 if st.button("🧹 Clear all records", key="btn_gdts_clear_all", use_container_width=True):
-                    st.session_state["gdts_results"] = []
-                    st.session_state["gdts_editor_ver"] = editor_ver + 1
-                    st.rerun()
+                    confirm_clear_datum_popup()
 
             render_single_point_downloads(
                 display_df,
