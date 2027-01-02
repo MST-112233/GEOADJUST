@@ -330,7 +330,7 @@ if st.session_state.get("app_auth", {}).get("logged_in") and (current() is None 
 
 if not st.session_state.get("app_auth", {}).get("logged_in"):
     st.markdown("<h1 class='main-title'>🌐 GEOADJUST</h1>", unsafe_allow_html=True)
-    st.markdown("<h3 style='color:#c62828;text-align:center'>BETA VERSION</h3>", unsafe_allow_html=True)
+    st.markdown("<h3 style='color:#c62828;text-align:center'> VERSION</h3>", unsafe_allow_html=True)
     st.markdown("<p class='sub-title'>Geodetic Network Adjustment & Spatial Toolkit</p>", unsafe_allow_html=True)
     st.error("**Beta & Research Disclaimer:** " + DISCLAIMER)
     if not st.session_state.get("_beta_accepted"):
